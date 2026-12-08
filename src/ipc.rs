@@ -34,8 +34,6 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         msg_type: Option<i64>,
         #[serde(default, skip_serializing_if = "is_false")]
-        raw: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
         with_meta: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         debug_source: bool,
