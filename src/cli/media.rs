@@ -109,3 +109,30 @@ fn key_of(keys: &serde_json::Value, rel: &str) -> Option<String> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
 }
+
+/// `wx media sns` — 下载并解密朋友圈图片或小视频。
+pub fn cmd_sns_media_extract(
+    tid: Option<i64>,
+    index: usize,
+    url: Option<String>,
+    key: Option<String>,
+    is_video: bool,
+    output: String,
+    overwrite: bool,
+    json: bool,
+) -> Result<()> {
+    if tid.is_none() && url.is_none() {
+        bail!("请提供 --tid 或 --url");
+    }
+    let req = crate::ipc::Request::SnsMediaExtract {
+        tid,
+        index,
+        url,
+        key,
+        is_video,
+        output,
+        overwrite,
+    };
+    let resp = super::transport::send(req)?;
+    super::output::print_value(&resp.data, &super::output::resolve(json))
+}

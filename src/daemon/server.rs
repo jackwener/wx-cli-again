@@ -392,6 +392,18 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             Ok(v) => Response::ok(v),
             Err(e) => Response::err(e.to_string()),
         },
+        SnsMediaExtract {
+            tid,
+            index,
+            url,
+            key,
+            is_video,
+            output,
+            overwrite,
+        } => match query::q_sns_media_extract(db, tid, index, url, key, is_video, &output, overwrite).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
     }
 }
 

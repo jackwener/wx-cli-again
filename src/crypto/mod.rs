@@ -1,3 +1,4 @@
+pub mod isaac64;
 pub mod sqlcipher;
 pub mod wal;
 

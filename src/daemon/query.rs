@@ -4614,6 +4614,11 @@ fn parse_media_from_timeline(timeline: Node) -> Vec<Value> {
                 "video_md5",
                 xml_text(xml_child(media, "videomd5")),
             );
+            insert_media_string(
+                &mut out,
+                "enc_key",
+                xml_attr(xml_child(media, "enc"), "key"),
+            );
             insert_media_i64(
                 &mut out,
                 "video_duration",
@@ -4646,10 +4651,11 @@ struct ParsedPost {
     content: String,
     media: Vec<Value>,
     location: String,
-    content_style: Option<String>,
+    content_type: Option<String>,
     title: Option<String>,
     url: Option<String>,
-    app_name: Option<String>,
+    article: Option<Value>,
+    link: Option<Value>,
     finder: Option<Value>,
     weapp: Option<Value>,
 }
@@ -4679,10 +4685,11 @@ fn parse_post_xml_fallback(tid: i64, user_name_column: &str, content: &str) -> P
         content: text,
         media: Vec::new(),
         location,
-        content_style: extract_xml_text(content, "contentStyle"),
-        title: extract_xml_text(content, "title").map(|s| unescape_html(&s)).filter(|s| !s.is_empty()),
-        url: extract_xml_text(content, "contentUrl").map(|s| unescape_html(&s)).filter(|s| !s.is_empty()),
-        app_name: extract_xml_text(content, "appName").map(|s| unescape_html(&s)).filter(|s| !s.is_empty()),
+        content_type: None,
+        title: extract_xml_text(content, "title").map(|s| unescape_html(&s)).filter(|s| !s.is_empty() && !s.contains("当前微信版本不支持展示该内容")),
+        url: extract_xml_text(content, "contentUrl").map(|s| unescape_html(&s)).filter(|s| !s.is_empty() && !s.starts_with("https://support.weixin.qq.com/")),
+        article: None,
+        link: None,
         finder: None,
         weapp: None,
     }
@@ -4722,36 +4729,25 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
         .unwrap_or_default();
 
     let content_obj = xml_child(timeline, "ContentObject");
-    let content_style = content_obj
-        .and_then(|co| xml_text(xml_child(co, "contentStyle")))
+    let content_type = content_obj
+        .and_then(|co| xml_text(xml_child(co, "type")))
         .filter(|s| !s.is_empty());
     let raw_title = content_obj
         .and_then(|co| xml_text(xml_child(co, "title")))
         .filter(|s| !s.is_empty() && !s.contains("当前微信版本不支持展示该内容"));
+    let raw_desc = content_obj
+        .and_then(|co| xml_text(xml_child(co, "description")))
+        .filter(|s| !s.is_empty());
     let raw_url = content_obj
         .and_then(|co| xml_text(xml_child(co, "contentUrl")))
         .filter(|s| !s.is_empty() && !s.starts_with("https://support.weixin.qq.com/"));
+    let source_nick = xml_text(xml_child(timeline, "sourceNickName")).filter(|s| !s.is_empty());
+    let public_user = xml_text(xml_child(timeline, "publicUserName")).filter(|s| !s.is_empty());
     let app_name = xml_child(timeline, "appInfo")
         .and_then(|ai| xml_text(xml_child(ai, "appName")))
         .filter(|s| !s.is_empty());
+
     let finder = parse_finder_metadata(content);
-    let url = raw_url.or_else(|| {
-        finder
-            .as_ref()
-            .and_then(|f| f.get("url").and_then(|v| v.as_str()).map(str::to_string))
-    });
-    let title = raw_title.or_else(|| {
-        finder.as_ref().and_then(|f| {
-            let nick = f.get("nickname").and_then(|v| v.as_str()).unwrap_or("");
-            let desc = f.get("desc").and_then(|v| v.as_str()).unwrap_or("");
-            match (nick.is_empty(), desc.is_empty()) {
-                (false, false) => Some(format!("[视频号] {}: {}", nick, desc)),
-                (false, true) => Some(format!("[视频号] {}", nick)),
-                (true, false) => Some(format!("[视频号] {}", desc)),
-                (true, true) => None,
-            }
-        })
-    });
     let weapp = timeline
         .descendants()
         .find(|n| n.tag_name().name().eq_ignore_ascii_case("weappInfo"))
@@ -4774,6 +4770,51 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
             if m.is_empty() { None } else { Some(Value::Object(m)) }
         });
 
+    let is_mp_article = public_user.is_some()
+        || source_nick.is_some()
+        || raw_url
+            .as_deref()
+            .is_some_and(|u| u.contains("mp.weixin.qq.com/"));
+
+    let (article, link) = if finder.is_none() && (raw_url.is_some() || is_mp_article) {
+        if is_mp_article {
+            let mut m = serde_json::Map::new();
+            if let Some(v) = source_nick { m.insert("account_name".into(), Value::String(v)); }
+            if let Some(v) = public_user { m.insert("account_username".into(), Value::String(v)); }
+            if let Some(v) = raw_title.as_ref() { m.insert("title".into(), Value::String(v.clone())); }
+            if let Some(v) = raw_desc.as_ref() { m.insert("description".into(), Value::String(v.clone())); }
+            if let Some(v) = raw_url.as_ref() { m.insert("url".into(), Value::String(v.clone())); }
+            (if m.is_empty() { None } else { Some(Value::Object(m)) }, None)
+        } else {
+            let mut m = serde_json::Map::new();
+            if let Some(v) = raw_title.as_ref() { m.insert("title".into(), Value::String(v.clone())); }
+            if let Some(v) = raw_desc.as_ref() { m.insert("description".into(), Value::String(v.clone())); }
+            if let Some(v) = raw_url.as_ref() { m.insert("url".into(), Value::String(v.clone())); }
+            if let Some(v) = app_name { m.insert("source".into(), Value::String(v)); }
+            (None, if m.is_empty() { None } else { Some(Value::Object(m)) })
+        }
+    } else {
+        (None, None)
+    };
+
+    let url = raw_url.or_else(|| {
+        finder
+            .as_ref()
+            .and_then(|f| f.get("url").and_then(|v| v.as_str()).map(str::to_string))
+    });
+    let title = raw_title.or_else(|| {
+        finder.as_ref().and_then(|f| {
+            let nick = f.get("nickname").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = f.get("desc").and_then(|v| v.as_str()).unwrap_or("");
+            match (nick.is_empty(), desc.is_empty()) {
+                (false, false) => Some(format!("[视频号] {}: {}", nick, desc)),
+                (false, true) => Some(format!("[视频号] {}", nick)),
+                (true, false) => Some(format!("[视频号] {}", desc)),
+                (true, true) => None,
+            }
+        })
+    });
+
     ParsedPost {
         tid,
         create_time,
@@ -4781,10 +4822,11 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
         content: text,
         media,
         location,
-        content_style,
+        content_type,
         title,
         url,
-        app_name,
+        article,
+        link,
         finder,
         weapp,
     }
@@ -4808,10 +4850,11 @@ fn post_to_value(p: ParsedPost, names: &Names) -> Value {
         "location": p.location,
     });
     if let Some(map) = obj.as_object_mut() {
-        if let Some(v) = p.content_style { map.insert("content_style".into(), Value::String(v)); }
+        if let Some(v) = p.content_type { map.insert("content_type".into(), Value::String(v)); }
         if let Some(v) = p.title { map.insert("title".into(), Value::String(v)); }
         if let Some(v) = p.url { map.insert("url".into(), Value::String(v)); }
-        if let Some(v) = p.app_name { map.insert("app_name".into(), Value::String(v)); }
+        if let Some(v) = p.article { map.insert("article".into(), v); }
+        if let Some(v) = p.link { map.insert("link".into(), v); }
         if let Some(v) = p.finder { map.insert("finder".into(), v); }
         if let Some(v) = p.weapp { map.insert("weapp".into(), v); }
     }
@@ -5648,6 +5691,163 @@ pub async fn q_extract(
     Ok(report)
 }
 
+fn detect_sns_media_format(data: &[u8]) -> &'static str {
+    if data.starts_with(b"\xff\xd8\xff") {
+        "jpg"
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        "gif"
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        "webp"
+    } else if data.len() >= 8 && &data[4..8] == b"ftyp" {
+        "mp4"
+    } else {
+        "bin"
+    }
+}
+
+pub async fn q_sns_media_extract(
+    db: &DbCache,
+    tid: Option<i64>,
+    index: usize,
+    url: Option<String>,
+    key: Option<String>,
+    is_video: bool,
+    output: &str,
+    overwrite: bool,
+) -> Result<Value> {
+    let output_path = std::path::PathBuf::from(output);
+    if output_path.exists() && !overwrite {
+        anyhow::bail!(
+            "目标已存在：{}（加 --overwrite 覆盖）",
+            output_path.display()
+        );
+    }
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("创建输出目录失败：{}", parent.display()))?;
+        }
+    }
+
+    let (download_url, seed, video_mode, expected_md5) = if let Some(post_tid) = tid {
+        let Some((conn, _mode)) = db.open_query_conn("sns/sns.db").await? else {
+            anyhow::bail!("sns/sns.db 未打开或缺少密钥（请 sudo wx key extract）");
+        };
+        let media_item = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let row: (String, String) = conn
+                .query_row(
+                    "SELECT COALESCE(user_name, ''), content FROM SnsTimeLine WHERE tid = ?1 LIMIT 1",
+                    [post_tid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .with_context(|| format!("sns.db 中找不到 tid={}", post_tid))?;
+            let parsed = parse_post_xml(post_tid, &row.0, &row.1);
+            let item = parsed
+                .media
+                .get(index)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("tid={} 不存在 media[{}]（共 {} 项）", post_tid, index, parsed.media.len()))?;
+            Ok(item)
+        })
+        .await??;
+
+        let raw_url = media_item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("media[{}] 缺少 url", index))?
+            .to_string();
+        let token = media_item.get("url_token").and_then(|v| v.as_str()).unwrap_or("");
+        let enc_idx = media_item.get("url_enc_idx").and_then(|v| v.as_str()).unwrap_or("1");
+        let full_url = if !token.is_empty() && !raw_url.contains("token=") {
+            let sep = if raw_url.contains('?') { '&' } else { '?' };
+            format!("{}{}token={}&idx={}", raw_url, sep, token, enc_idx)
+        } else {
+            raw_url
+        };
+
+        let mtype = media_item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let vid = is_video || mtype == "6";
+        let key_str = if vid {
+            media_item
+                .get("enc_key")
+                .or_else(|| media_item.get("url_key"))
+                .and_then(|v| v.as_str())
+        } else {
+            media_item
+                .get("url_key")
+                .or_else(|| media_item.get("enc_key"))
+                .and_then(|v| v.as_str())
+        }
+        .unwrap_or("0");
+        let seed_val = key_str.parse::<u64>().unwrap_or(0);
+        let md5_str = media_item
+            .get("md5")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        (full_url, seed_val, vid, md5_str)
+    } else {
+        let raw_url = url.ok_or_else(|| anyhow::anyhow!("请提供 --tid 或 --url"))?;
+        let seed_val = key
+            .as_deref()
+            .unwrap_or("0")
+            .trim()
+            .parse::<u64>()
+            .context("--key 必须是无符号整数")?;
+        (raw_url, seed_val, is_video, String::new())
+    };
+
+    let output_path2 = output_path.clone();
+    let report = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let out = std::process::Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "60",
+                "-A",
+                "MicroMessenger Client",
+                &download_url,
+            ])
+            .output()
+            .context("调用 curl 下载失败")?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("下载朋友圈媒体失败 ({}): {}", out.status, err.trim());
+        }
+        let mut data = out.stdout;
+        if seed != 0 {
+            let limit = if video_mode {
+                Some(crate::crypto::isaac64::SNS_VIDEO_ENCRYPT_LEN)
+            } else {
+                None
+            };
+            crate::crypto::isaac64::decrypt_sns_media_in_place(&mut data, seed, limit);
+        }
+        std::fs::write(&output_path2, &data)
+            .with_context(|| format!("写出文件失败：{}", output_path2.display()))?;
+        let fmt = detect_sns_media_format(&data);
+        let actual_md5 = format!("{:x}", md5::compute(&data));
+        Ok(json!({
+            "kind": if video_mode { "video" } else { "image" },
+            "tid": tid,
+            "index": index,
+            "encrypted": seed != 0,
+            "format": fmt,
+            "output": output_path2.display().to_string(),
+            "output_size": data.len(),
+            "md5": if expected_md5.is_empty() { actual_md5 } else { expected_md5 },
+            "actual_md5": format!("{:x}", md5::compute(&data)),
+        }))
+    })
+    .await??;
+
+    Ok(report)
+}
+
 /// 解析 `kinds` 参数到 `(AttachmentKind, lo32_local_type)` 列表。
 /// 当前只支持 image；命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
 fn parse_attachment_kinds(
@@ -6332,5 +6532,32 @@ mod sns_tests {
         assert_eq!(item.get("width").and_then(Value::as_i64), Some(640));
         assert_eq!(item.get("height").and_then(Value::as_i64), Some(480));
         assert!(!item.contains_key("total_size"));
+    }
+
+    #[test]
+    fn sns_post_parses_article_and_video_enc_key() {
+        let xml = r#"<SnsDataItem><TimelineObject>
+          <id>1</id><username>wxid_u</username><createTime>1796745160</createTime>
+          <contentDesc>配文</contentDesc>
+          <publicUserName>gh_abc</publicUserName>
+          <sourceNickName>某公众号</sourceNickName>
+          <ContentObject>
+            <title>文章标题</title>
+            <description>摘要</description>
+            <contentUrl>https://mp.weixin.qq.com/s/test</contentUrl>
+            <type>3</type>
+            <mediaList><media>
+              <type>6</type>
+              <url md5="deadbeef">http://shzjwxsns.video.qq.com/102/20202/snsvideodownload?encfilekey=abc</url>
+              <enc key="1949994344">1</enc>
+            </media></mediaList>
+          </ContentObject>
+        </TimelineObject></SnsDataItem>"#;
+        let p = parse_post_xml(1, "wxid_u", xml);
+        assert_eq!(p.content_type.as_deref(), Some("3"));
+        assert_eq!(p.article.as_ref().unwrap()["account_name"], "某公众号");
+        assert_eq!(p.article.as_ref().unwrap()["account_username"], "gh_abc");
+        assert_eq!(p.article.as_ref().unwrap()["url"], "https://mp.weixin.qq.com/s/test");
+        assert_eq!(p.media[0]["enc_key"], "1949994344");
     }
 }
