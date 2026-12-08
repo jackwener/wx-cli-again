@@ -394,6 +394,7 @@ pub async fn q_history(
     // 游标：create_time 严格大于该值（向更新翻页）
     before_ts: Option<i64>,
     msg_type: Option<i64>,
+    raw: bool,
     with_meta: bool,
     debug_source: bool,
 ) -> Result<Value> {
@@ -471,6 +472,7 @@ pub async fn q_history(
                 after2,
                 before2,
                 msg_type,
+                raw,
                 per_db_cap,
                 0,
             )
@@ -655,6 +657,7 @@ pub async fn q_timeline(
             after_ts,
             None,
             msg_type,
+            false,
             false,
             false,
         )
@@ -1455,6 +1458,7 @@ fn query_messages(
         None,
         None,
         msg_type,
+        false,
         limit,
         offset,
     )
@@ -1474,6 +1478,7 @@ fn query_messages_conn(
     // create_time > before_ts（向更新翻页）
     before_ts: Option<i64>,
     msg_type: Option<i64>,
+    raw: bool,
     limit: usize,
     offset: usize,
 ) -> Result<Vec<Value>> {
@@ -1560,6 +1565,9 @@ fn query_messages_conn(
         add_sender_identity(&mut msg, is_group, &sender_username, names_map, group_nicknames);
         if let Some(u) = url {
             msg["url"] = serde_json::Value::String(u);
+        }
+        if raw {
+            msg["raw_content"] = serde_json::Value::String(content);
         }
         result.push(msg);
     }
@@ -2387,7 +2395,43 @@ fn parse_appmsg_dom(text: &str) -> Option<String> {
     match atype.as_str() {
         "6" => Some(format_file_appmsg(appmsg, &title)),
         "19" => Some(format_record_appmsg(appmsg, &title)),
+        "51" => Some(format_finder_appmsg(&doc, "[视频号]", "finderFeed")),
+        "63" | "88" => Some(format_finder_appmsg(&doc, "[视频号直播]", "finderLive")),
         _ => None,
+    }
+}
+
+fn format_finder_appmsg(doc: &Document<'_>, prefix: &str, scope_tag: &str) -> String {
+    let scope = doc
+        .descendants()
+        .find(|n| n.tag_name().name().eq_ignore_ascii_case(scope_tag));
+    let mut nickname = String::new();
+    let mut desc = String::new();
+    if let Some(node) = scope {
+        for child in node.descendants() {
+            let name = child.tag_name().name();
+            if nickname.is_empty()
+                && (name.eq_ignore_ascii_case("nickname")
+                    || name.eq_ignore_ascii_case("finderNickname"))
+            {
+                if let Some(t) = xml_text(Some(child)) {
+                    nickname = t;
+                }
+            } else if desc.is_empty()
+                && (name.eq_ignore_ascii_case("desc")
+                    || name.eq_ignore_ascii_case("description"))
+            {
+                if let Some(t) = xml_text(Some(child)) {
+                    desc = t;
+                }
+            }
+        }
+    }
+    match (nickname.is_empty(), desc.is_empty()) {
+        (false, false) => format!("{} {}: {}", prefix, nickname, collapse_text(&desc, 80)),
+        (false, true) => format!("{} {}", prefix, nickname),
+        (true, false) => format!("{} {}", prefix, collapse_text(&desc, 80)),
+        (true, true) => prefix.to_string(),
     }
 }
 
@@ -2655,14 +2699,18 @@ fn strip_xml_cdata(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-/// 从 appmsg XML 中提取链接 URL（优先取 <url>，fallback 到 <url1>）
+/// 从 appmsg XML 中提取链接 URL（优先取 <url>，fallback 到 <url1>；视频号从 finderFeed/finderLive 提取）
 fn extract_appmsg_url(text: &str) -> Option<String> {
     let xml = strip_group_prefix(text);
     if !xml.contains("<appmsg") {
         return None;
     }
-    if extract_xml_text(&xml, "type").as_deref() == Some("57") {
+    let atype = extract_xml_text(&xml, "type");
+    if atype.as_deref() == Some("57") {
         return None;
+    }
+    if matches!(atype.as_deref(), Some("51" | "63" | "88")) {
+        return extract_finder_url(&xml);
     }
     let url = extract_xml_text(&xml, "url")
         .or_else(|| extract_xml_text(&xml, "url1"))
@@ -2671,6 +2719,41 @@ fn extract_appmsg_url(text: &str) -> Option<String> {
         return None;
     }
     Some(url)
+}
+
+fn extract_finder_url(xml: &str) -> Option<String> {
+    let candidate_tags = ["url", "playUrl", "dataUrl", "coverUrl"];
+    if let Ok(doc) = Document::parse(xml) {
+        if let Some(scope) = doc.descendants().find(|n| {
+            let name = n.tag_name().name();
+            name.eq_ignore_ascii_case("finderFeed") || name.eq_ignore_ascii_case("finderLive")
+        }) {
+            for tag in candidate_tags {
+                if let Some(val) = scope
+                    .descendants()
+                    .find(|n| n.tag_name().name().eq_ignore_ascii_case(tag))
+                    .and_then(|n| xml_text(Some(n)))
+                    .map(|s| unescape_html(strip_xml_cdata(&s)))
+                    .filter(|u| (u.starts_with("http://") || u.starts_with("https://")) && !u.contains("support.weixin.qq.com/update"))
+                {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    for scope_tag in ["finderFeed", "finderLive"] {
+        if let Some(block) = extract_xml_text(xml, scope_tag) {
+            for tag in candidate_tags {
+                if let Some(val) = extract_xml_text(&block, tag)
+                    .map(|s| unescape_html(strip_xml_cdata(&s)))
+                    .filter(|u| (u.starts_with("http://") || u.starts_with("https://")) && !u.contains("support.weixin.qq.com/update"))
+                {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_xml_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
@@ -2694,6 +2777,37 @@ fn unescape_html(s: &str) -> String {
         .replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+}
+
+#[cfg(test)]
+mod finder_appmsg_tests {
+    use super::{extract_appmsg_url, parse_appmsg};
+
+    #[test]
+    fn finder_feed_extracts_nickname_desc_and_media_url() {
+        let xml = r#"<?xml version="1.0"?>
+<msg>
+  <appmsg>
+    <title>当前微信版本不支持展示该内容，请升级至最新版本。</title>
+    <type>51</type>
+    <url>https://support.weixin.qq.com/update/</url>
+    <finderFeed>
+      <nickname><![CDATA[测试视频号]]></nickname>
+      <desc><![CDATA[测试文案 &amp; 教程]]></desc>
+      <mediaList>
+        <media>
+          <url><![CDATA[http://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=abc&amp;idx=1]]></url>
+          <coverUrl><![CDATA[https://wxapp.tc.qq.com/cover.jpg]]></coverUrl>
+        </media>
+      </mediaList>
+    </finderFeed>
+  </appmsg>
+</msg>"#;
+        let parsed = parse_appmsg(xml).expect("should parse finderFeed");
+        assert!(parsed.starts_with("[视频号] 测试视频号: 测试文案"));
+        let url = extract_appmsg_url(xml).expect("should extract finder media url");
+        assert_eq!(url, "http://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=abc&idx=1");
+    }
 }
 
 #[cfg(test)]

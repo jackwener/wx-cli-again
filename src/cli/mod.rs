@@ -97,6 +97,9 @@ enum Commands {
         before: Option<String>,
         #[arg(long = "type", value_name = "TYPE", help = MSG_TYPE_HELP, value_parser = clap_parse_msg_type)]
         msg_type: Option<String>,
+        /// 包含原始消息内容（raw_content）
+        #[arg(long)]
+        raw: bool,
         /// 输出 JSON（默认 YAML）
         #[arg(long)]
         json: bool,
@@ -474,6 +477,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             after,
             before,
             msg_type,
+            raw,
             json,
         } => history::cmd_history(
             chat,
@@ -484,6 +488,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             after,
             before,
             msg_type,
+            raw,
             OutputOpts {
                 json,
                 with_meta: base_with_meta,

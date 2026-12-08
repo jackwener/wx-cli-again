@@ -164,6 +164,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             after_ts,
             before_ts,
             msg_type,
+            raw,
             with_meta,
             debug_source,
         } => {
@@ -178,6 +179,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 after_ts,
                 before_ts,
                 msg_type,
+                raw,
                 with_meta,
                 debug_source,
             )

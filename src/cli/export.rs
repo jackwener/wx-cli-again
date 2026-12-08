@@ -26,6 +26,7 @@ pub fn cmd_export(
         after_ts: None,
         before_ts: None,
         msg_type: None,
+        raw: false,
         with_meta,
         debug_source,
     };
