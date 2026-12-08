@@ -4646,6 +4646,12 @@ struct ParsedPost {
     content: String,
     media: Vec<Value>,
     location: String,
+    content_style: Option<String>,
+    title: Option<String>,
+    url: Option<String>,
+    app_name: Option<String>,
+    finder: Option<Value>,
+    weapp: Option<Value>,
 }
 
 fn parse_post_xml_fallback(tid: i64, user_name_column: &str, content: &str) -> ParsedPost {
@@ -4673,6 +4679,12 @@ fn parse_post_xml_fallback(tid: i64, user_name_column: &str, content: &str) -> P
         content: text,
         media: Vec::new(),
         location,
+        content_style: extract_xml_text(content, "contentStyle"),
+        title: extract_xml_text(content, "title").map(|s| unescape_html(&s)).filter(|s| !s.is_empty()),
+        url: extract_xml_text(content, "contentUrl").map(|s| unescape_html(&s)).filter(|s| !s.is_empty()),
+        app_name: extract_xml_text(content, "appName").map(|s| unescape_html(&s)).filter(|s| !s.is_empty()),
+        finder: None,
+        weapp: None,
     }
 }
 
@@ -4709,6 +4721,59 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
         .map(str::to_string)
         .unwrap_or_default();
 
+    let content_obj = xml_child(timeline, "ContentObject");
+    let content_style = content_obj
+        .and_then(|co| xml_text(xml_child(co, "contentStyle")))
+        .filter(|s| !s.is_empty());
+    let raw_title = content_obj
+        .and_then(|co| xml_text(xml_child(co, "title")))
+        .filter(|s| !s.is_empty() && !s.contains("当前微信版本不支持展示该内容"));
+    let raw_url = content_obj
+        .and_then(|co| xml_text(xml_child(co, "contentUrl")))
+        .filter(|s| !s.is_empty() && !s.starts_with("https://support.weixin.qq.com/"));
+    let app_name = xml_child(timeline, "appInfo")
+        .and_then(|ai| xml_text(xml_child(ai, "appName")))
+        .filter(|s| !s.is_empty());
+    let finder = parse_finder_metadata(content);
+    let url = raw_url.or_else(|| {
+        finder
+            .as_ref()
+            .and_then(|f| f.get("url").and_then(|v| v.as_str()).map(str::to_string))
+    });
+    let title = raw_title.or_else(|| {
+        finder.as_ref().and_then(|f| {
+            let nick = f.get("nickname").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = f.get("desc").and_then(|v| v.as_str()).unwrap_or("");
+            match (nick.is_empty(), desc.is_empty()) {
+                (false, false) => Some(format!("[视频号] {}: {}", nick, desc)),
+                (false, true) => Some(format!("[视频号] {}", nick)),
+                (true, false) => Some(format!("[视频号] {}", desc)),
+                (true, true) => None,
+            }
+        })
+    });
+    let weapp = timeline
+        .descendants()
+        .find(|n| n.tag_name().name().eq_ignore_ascii_case("weappInfo"))
+        .and_then(|wi| {
+            let mut m = serde_json::Map::new();
+            for (dst, tag) in [
+                ("username", "appUserName"),
+                ("page_path", "pagePath"),
+                ("appid", "appId"),
+            ] {
+                if let Some(v) = wi
+                    .descendants()
+                    .find(|n| n.tag_name().name().eq_ignore_ascii_case(tag))
+                    .and_then(|n| xml_text(Some(n)))
+                    .filter(|s| !s.is_empty())
+                {
+                    m.insert(dst.into(), Value::String(v));
+                }
+            }
+            if m.is_empty() { None } else { Some(Value::Object(m)) }
+        });
+
     ParsedPost {
         tid,
         create_time,
@@ -4716,6 +4781,12 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
         content: text,
         media,
         location,
+        content_style,
+        title,
+        url,
+        app_name,
+        finder,
+        weapp,
     }
 }
 
@@ -4725,7 +4796,7 @@ fn post_to_value(p: ParsedPost, names: &Names) -> Value {
     } else {
         names.display(&p.author_username)
     };
-    json!({
+    let mut obj = json!({
         "tid": p.tid,
         "timestamp": p.create_time,
         "time": fmt_time(p.create_time, "%Y-%m-%d %H:%M"),
@@ -4735,7 +4806,16 @@ fn post_to_value(p: ParsedPost, names: &Names) -> Value {
         "media_count": p.media.len() as i64,
         "media": p.media,
         "location": p.location,
-    })
+    });
+    if let Some(map) = obj.as_object_mut() {
+        if let Some(v) = p.content_style { map.insert("content_style".into(), Value::String(v)); }
+        if let Some(v) = p.title { map.insert("title".into(), Value::String(v)); }
+        if let Some(v) = p.url { map.insert("url".into(), Value::String(v)); }
+        if let Some(v) = p.app_name { map.insert("app_name".into(), Value::String(v)); }
+        if let Some(v) = p.finder { map.insert("finder".into(), v); }
+        if let Some(v) = p.weapp { map.insert("weapp".into(), v); }
+    }
+    obj
 }
 
 /// 查询朋友圈时间线：按时间/作者筛选。用于浏览自己或好友的朋友圈。
