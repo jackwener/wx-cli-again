@@ -12,7 +12,6 @@ pub fn cmd_history(
     after: Option<String>,
     before: Option<String>,
     msg_type: Option<String>,
-    raw: bool,
     opts: OutputOpts,
 ) -> Result<()> {
     let since_ts = since.as_deref().map(parse_time).transpose()?;
@@ -34,7 +33,6 @@ pub fn cmd_history(
         after_ts,
         before_ts,
         msg_type: type_val,
-        raw,
         with_meta,
         debug_source,
     };

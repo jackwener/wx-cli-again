@@ -394,7 +394,6 @@ pub async fn q_history(
     // 游标：create_time 严格大于该值（向更新翻页）
     before_ts: Option<i64>,
     msg_type: Option<i64>,
-    raw: bool,
     with_meta: bool,
     debug_source: bool,
 ) -> Result<Value> {
@@ -472,7 +471,6 @@ pub async fn q_history(
                 after2,
                 before2,
                 msg_type,
-                raw,
                 per_db_cap,
                 0,
             )
@@ -657,7 +655,6 @@ pub async fn q_timeline(
             after_ts,
             None,
             msg_type,
-            false,
             false,
             false,
         )
@@ -1458,7 +1455,6 @@ fn query_messages(
         None,
         None,
         msg_type,
-        false,
         limit,
         offset,
     )
@@ -1478,7 +1474,6 @@ fn query_messages_conn(
     // create_time > before_ts（向更新翻页）
     before_ts: Option<i64>,
     msg_type: Option<i64>,
-    raw: bool,
     limit: usize,
     offset: usize,
 ) -> Result<Vec<Value>> {
@@ -1565,9 +1560,6 @@ fn query_messages_conn(
         add_sender_identity(&mut msg, is_group, &sender_username, names_map, group_nicknames);
         if let Some(u) = url {
             msg["url"] = serde_json::Value::String(u);
-        }
-        if raw {
-            msg["raw_content"] = serde_json::Value::String(content);
         }
         result.push(msg);
     }
@@ -2314,6 +2306,11 @@ pub fn attach_type_fields(msg: &mut Value, local_type: i64, content: &str) {
         if code == 49 {
             if let Some(at) = appmsg_type_code(content) {
                 obj.insert("appmsg_type".into(), json!(at));
+                if matches!(at, 51 | 63 | 88) {
+                    if let Some(finder) = parse_finder_metadata(content) {
+                        obj.insert("finder".into(), finder);
+                    }
+                }
             }
         }
     }
@@ -2779,12 +2776,84 @@ fn unescape_html(s: &str) -> String {
         .replace("&apos;", "'")
 }
 
+fn parse_finder_metadata(content: &str) -> Option<Value> {
+    let xml = strip_group_prefix(content);
+    let doc = Document::parse(&xml).ok()?;
+    let scope = doc.descendants().find(|n| {
+        let name = n.tag_name().name();
+        name.eq_ignore_ascii_case("finderFeed") || name.eq_ignore_ascii_case("finderLive")
+    })?;
+
+    let first_tag = |tags: &[&str]| -> Option<String> {
+        for tag in tags {
+            if let Some(val) = scope
+                .descendants()
+                .find(|n| n.tag_name().name().eq_ignore_ascii_case(tag))
+                .and_then(|n| xml_text(Some(n)))
+                .map(|s| unescape_html(strip_xml_cdata(&s)))
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val);
+            }
+        }
+        None
+    };
+
+    let mut map = serde_json::Map::new();
+    if let Some(v) = first_tag(&["objectId"]) {
+        map.insert("object_id".into(), json!(v));
+    }
+    if let Some(v) = first_tag(&["objectNonceId"]) {
+        map.insert("object_nonce_id".into(), json!(v));
+    }
+    if let Some(v) = first_tag(&["username", "finderUsername"]) {
+        map.insert("username".into(), json!(v));
+    }
+    if let Some(v) = first_tag(&["nickname", "finderNickname"]) {
+        map.insert("nickname".into(), json!(v));
+    }
+    if let Some(v) = first_tag(&["desc", "description"]) {
+        map.insert("desc".into(), json!(v));
+    }
+    if let Some(v) = first_tag(&["avatar", "headUrl"]) {
+        map.insert("avatar".into(), json!(v));
+    }
+    if let Some(v) = first_tag(&["coverUrl", "thumbUrl"]) {
+        map.insert("cover_url".into(), json!(v));
+    }
+    if let Some(v) = extract_finder_url(&xml) {
+        map.insert("url".into(), json!(v));
+    }
+    if let Some(v) = first_tag(&["videoPlayDuration"]).and_then(|s| s.parse::<u64>().ok()) {
+        map.insert("duration".into(), json!(v));
+    }
+    if let Some(v) = first_tag(&["width"]).and_then(|s| s.parse::<u64>().ok()) {
+        map.insert("width".into(), json!(v));
+    }
+    if let Some(v) = first_tag(&["height"]).and_then(|s| s.parse::<u64>().ok()) {
+        map.insert("height".into(), json!(v));
+    }
+    if let Some(v) = first_tag(&["feedType"]) {
+        map.insert("feed_type".into(), json!(v));
+    }
+    if let Some(v) = first_tag(&["liveId", "finderLiveId"]).filter(|s| s != "0") {
+        map.insert("live_id".into(), json!(v));
+    }
+
+    if map.is_empty() {
+        None
+    } else {
+        Some(Value::Object(map))
+    }
+}
+
 #[cfg(test)]
 mod finder_appmsg_tests {
-    use super::{extract_appmsg_url, parse_appmsg};
+    use super::{attach_type_fields, extract_appmsg_url, parse_appmsg};
+    use serde_json::json;
 
     #[test]
-    fn finder_feed_extracts_nickname_desc_and_media_url() {
+    fn finder_feed_extracts_rich_metadata_and_media_url() {
         let xml = r#"<?xml version="1.0"?>
 <msg>
   <appmsg>
@@ -2792,10 +2861,18 @@ mod finder_appmsg_tests {
     <type>51</type>
     <url>https://support.weixin.qq.com/update/</url>
     <finderFeed>
+      <objectId><![CDATA[15069107109584504915]]></objectId>
+      <feedType><![CDATA[4]]></feedType>
       <nickname><![CDATA[测试视频号]]></nickname>
+      <username><![CDATA[v2_test@finder]]></username>
       <desc><![CDATA[测试文案 &amp; 教程]]></desc>
+      <objectNonceId><![CDATA[nonce-123]]></objectNonceId>
+      <liveId><![CDATA[0]]></liveId>
       <mediaList>
         <media>
+          <videoPlayDuration><![CDATA[22]]></videoPlayDuration>
+          <width><![CDATA[1080]]></width>
+          <height><![CDATA[1920]]></height>
           <url><![CDATA[http://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=abc&amp;idx=1]]></url>
           <coverUrl><![CDATA[https://wxapp.tc.qq.com/cover.jpg]]></coverUrl>
         </media>
@@ -2807,6 +2884,19 @@ mod finder_appmsg_tests {
         assert!(parsed.starts_with("[视频号] 测试视频号: 测试文案"));
         let url = extract_appmsg_url(xml).expect("should extract finder media url");
         assert_eq!(url, "http://wxapp.tc.qq.com/251/20302/stodownload?encfilekey=abc&idx=1");
+
+        let mut msg = json!({});
+        attach_type_fields(&mut msg, 49, xml);
+        assert_eq!(msg["appmsg_type"], 51);
+        assert_eq!(msg["finder"]["object_id"], "15069107109584504915");
+        assert_eq!(msg["finder"]["object_nonce_id"], "nonce-123");
+        assert_eq!(msg["finder"]["username"], "v2_test@finder");
+        assert_eq!(msg["finder"]["nickname"], "测试视频号");
+        assert_eq!(msg["finder"]["duration"], 22);
+        assert_eq!(msg["finder"]["width"], 1080);
+        assert_eq!(msg["finder"]["height"], 1920);
+        assert_eq!(msg["finder"]["cover_url"], "https://wxapp.tc.qq.com/cover.jpg");
+        assert!(msg["finder"].get("live_id").is_none());
     }
 }
 
