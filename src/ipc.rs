@@ -210,6 +210,22 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "is_false")]
         debug_source: bool,
     },
+    /// 下载并解密朋友圈媒体（图片或小视频）
+    SnsMediaExtract {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tid: Option<i64>,
+        #[serde(default)]
+        index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        is_video: bool,
+        output: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        overwrite: bool,
+    },
 }
 
 /// daemon 的响应

@@ -422,6 +422,33 @@ enum MediaAction {
         #[arg(short = 'o', long)]
         output: String,
     },
+    /// 下载并解密朋友圈图片或小视频（ISAAC-64）
+    Sns {
+        /// 朋友圈帖子 tid（从 wx sns-feed 获取）
+        #[arg(long, allow_hyphen_values = true)]
+        tid: Option<i64>,
+        /// 多图时的媒体索引（0-based）
+        #[arg(long, default_value = "0")]
+        index: usize,
+        /// 直接指定 CDN URL（不传 --tid 时使用）
+        #[arg(long)]
+        url: Option<String>,
+        /// 直接指定解密密钥（url_key 或 enc_key）
+        #[arg(long)]
+        key: Option<String>,
+        /// 按视频模式解密（仅解密前 128 KB；传 --tid 时自动识别）
+        #[arg(long)]
+        video: bool,
+        /// 输出文件路径
+        #[arg(short = 'o', long)]
+        output: String,
+        /// 允许覆盖已存在的目标文件
+        #[arg(long)]
+        overwrite: bool,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -682,6 +709,16 @@ fn dispatch(cli: Cli) -> Result<()> {
                 chat,
                 output,
             } => media::cmd_voice_export(svr_id, chat, output),
+            MediaAction::Sns {
+                tid,
+                index,
+                url,
+                key,
+                video,
+                output,
+                overwrite,
+                json,
+            } => media::cmd_sns_media_extract(tid, index, url, key, video, output, overwrite, json),
         },
     }
 }
