@@ -60,11 +60,24 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     let db_dir = resolve_db_dir(&config_path)?;
     println!("数据目录: {}", db_dir.display());
 
-    // 读取已有密钥（验证仍有效的保留，避免 force 扫描不全时丢 key）
-    let keys_file_path = config_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("all_keys.json");
+    // 读取已有密钥（验证仍有效的保留，避免 force 扫描不全时丢 key）。
+    // 尊重 config.json 中自定义的 keys_file（绝对/相对路径），
+    // 否则 force 提取的结果会写错文件，daemon 永远读不到新密钥。
+    let keys_file_setting = if config_path.exists() {
+        std::fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+            .and_then(|v| {
+                v.get("keys_file")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "all_keys.json".to_string())
+    } else {
+        "all_keys.json".to_string()
+    };
+    let keys_file_path = resolve_keys_path(&config_path, &keys_file_setting);
     let existing_entries = load_existing_entries(&keys_file_path, &db_dir).unwrap_or_default();
     if !existing_entries.is_empty() {
         println!(

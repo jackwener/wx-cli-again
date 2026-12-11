@@ -7,7 +7,11 @@ use std::time::Duration;
 use crate::config;
 use crate::ipc::{Request, Response};
 
-const STARTUP_TIMEOUT_SECS: u64 = 15;
+/// daemon 启动/就绪等待上限。
+///
+/// 首次冷启动时 daemon 需要全量解密大库（大库上可能需要 ~120s），
+/// 15s 的旧超时会让用户误判为启动失败并反复重启，进而造成双 daemon 竞态。
+const STARTUP_TIMEOUT_SECS: u64 = 120;
 #[cfg(unix)]
 const STOP_TIMEOUT_MS: u64 = 2_000;
 
@@ -113,11 +117,12 @@ fn preflight_cli_dir_writable() -> Result<()> {
 /// 启动 daemon 进程（自身二进制，设置 WX_DAEMON_MODE=1）
 fn start_daemon() -> Result<()> {
     let exe = std::env::current_exe().context("无法获取当前可执行文件路径")?;
-    let child_pid: u32;
 
     // 预检：当前用户是否能写 ~/.wx-cli/。如果不能，给出可操作的错误信息，
-    // 而不是 spawn 一个注定失败的 daemon 然后超时 15s。
+    // 而不是 spawn 一个注定失败的 daemon 然后长时间超时。
     preflight_cli_dir_writable()?;
+
+    let mut child: std::process::Child;
 
     #[cfg(unix)]
     {
@@ -147,8 +152,7 @@ fn start_daemon() -> Result<()> {
                 Ok(())
             });
         }
-        let child = cmd.spawn().context("无法启动 daemon 进程")?;
-        child_pid = child.id();
+        child = cmd.spawn().context("无法启动 daemon 进程")?;
     }
 
     #[cfg(windows)]
@@ -165,7 +169,7 @@ fn start_daemon() -> Result<()> {
             .and_then(|f| f.try_clone().map(|g| (f, g)))
             .map(|(f, g)| (std::process::Stdio::from(f), std::process::Stdio::from(g)))
             .unwrap_or_else(|_| (std::process::Stdio::null(), std::process::Stdio::null()));
-        let child = std::process::Command::new(&exe)
+        child = std::process::Command::new(&exe)
             .env("WX_DAEMON_MODE", "1")
             .stdin(std::process::Stdio::null())
             .stdout(stdout_stdio)
@@ -173,16 +177,44 @@ fn start_daemon() -> Result<()> {
             .creation_flags(0x00000008) // DETACHED_PROCESS
             .spawn()
             .context("无法启动 daemon 进程")?;
-        child_pid = child.id();
     }
 
+    let child_pid = child.id();
+
     // 等待 daemon 就绪（最多 STARTUP_TIMEOUT_SECS 秒）
+    let mut hinted = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(STARTUP_TIMEOUT_SECS);
+    let start = std::time::Instant::now();
+    // 子进程退出时刻：daemon 启动即退（缺 config / keys 文件、权限等），
+    // 或让位给已有实例（单实例锁）。前者要快速失败，后者要继续等它就绪。
+    let mut child_exited_at: Option<std::time::Instant> = None;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(300));
+        if !hinted && start.elapsed() >= Duration::from_secs(20) {
+            hinted = true;
+            eprintln!("等待 wx-daemon 就绪（首次冷启动需解密数据库，可能耗时 1-2 分钟）…");
+        }
         if is_alive() {
-            write_pid_file(child_pid, &exe)?;
+            // 仅当本进程启动的 daemon 仍在运行时才写 pid 文件；
+            // 若已退出则是让位给已有实例，避免用死 PID 覆盖。
+            let child_running =
+                child_exited_at.is_none() && matches!(child.try_wait(), Ok(None));
+            if child_running {
+                write_pid_file(child_pid, &exe)?;
+            }
             return Ok(());
+        }
+        if child_exited_at.is_none() && matches!(child.try_wait(), Ok(Some(_))) {
+            child_exited_at = Some(std::time::Instant::now());
+        }
+        // 启动即退出且 10s 内没有任何实例就绪：快速失败
+        if let Some(t0) = child_exited_at {
+            if t0.elapsed() >= Duration::from_secs(10) {
+                bail!(
+                    "wx-daemon 启动后立即退出\n请先运行 wx init 初始化，并查看日志: {}",
+                    config::log_path().display()
+                )
+            }
         }
     }
 

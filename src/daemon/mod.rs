@@ -62,6 +62,15 @@ async fn async_run() -> Result<()> {
 
     let pid = std::process::id();
 
+    // 单实例守卫：冷缓存全量解密期间 socket 尚未 bind，防止并发 spawn 第二个 daemon
+    if !acquire_singleton_lock() {
+        eprintln!("[daemon] 已有另一个 wx-daemon 实例正在启动/运行，本实例退出");
+        std::process::exit(0);
+    }
+
+    // 提前写 pid 文件：让 `wx daemon stop` 在预热阶段也能找到并停止本进程
+    write_pid_file_early(pid);
+
     // 注册 SIGTERM / SIGINT 处理
     setup_signal_handler().await;
 
@@ -202,6 +211,121 @@ fn cleanup_and_exit() {
 fn cleanup_ipc_files() {
     let _ = std::fs::remove_file(config::sock_path());
     let _ = std::fs::remove_file(config::pid_path());
+    // Windows 的单实例锁是 marker 文件语义，退出时清理；Unix 的 flock 随进程自动释放，不删文件。
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(config::cli_dir().join("daemon.lock"));
+}
+
+/// 单实例锁：成功持有返回 true；已有实例在启动/运行则返回 false。
+fn acquire_singleton_lock() -> bool {
+    #[cfg(unix)]
+    {
+        let lock_path = config::cli_dir().join("daemon.lock");
+        if let Some(parent) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(file) => {
+                use std::io::Write;
+                use std::os::unix::io::AsRawFd;
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    let would_block = err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                        || err.raw_os_error() == Some(libc::EAGAIN);
+                    if would_block {
+                        return false;
+                    }
+                    eprintln!("[daemon] 获取单实例锁失败（忽略继续）: {}", err);
+                }
+                let mut file = file;
+                let _ = writeln!(file, "{}", std::process::id());
+                // fd 与锁必须存活到进程退出
+                std::mem::forget(file);
+                true
+            }
+            Err(e) => {
+                eprintln!("[daemon] 打开锁文件失败（忽略继续）: {}", e);
+                true
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let lock_path = config::cli_dir().join("daemon.lock");
+        if let Some(parent) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = writeln!(f, "{}", std::process::id());
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let holder = std::fs::read_to_string(&lock_path)
+                    .ok()
+                    .and_then(|c| c.trim().parse::<u32>().ok());
+                match holder {
+                    Some(pid) if pid != std::process::id() && windows_pid_alive(pid) => false,
+                    _ => {
+                        let _ = std::fs::remove_file(&lock_path);
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&lock_path)
+                            .map(|mut f| {
+                                use std::io::Write;
+                                let _ = writeln!(f, "{}", std::process::id());
+                            })
+                            .is_ok()
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[daemon] 创建锁文件失败（忽略继续）: {}", e);
+                true
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
+#[cfg(windows)]
+fn windows_pid_alive(pid: u32) -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {}", pid)])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+        .unwrap_or(false)
+}
+
+/// 预热阶段就写 pid 文件，让 `wx daemon stop` 不必等 socket bind 完成。
+fn write_pid_file_early(pid: u32) {
+    #[derive(serde::Serialize)]
+    struct PidFileEarly {
+        pid: u32,
+        exe: Option<std::path::PathBuf>,
+    }
+    let exe = std::env::current_exe().ok();
+    let content = serde_json::to_string(&PidFileEarly { pid, exe }).unwrap_or_default();
+    let path = config::pid_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, content);
 }
 
 #[cfg(test)]

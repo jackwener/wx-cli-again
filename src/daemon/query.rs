@@ -418,7 +418,11 @@ pub async fn q_history(
     // 按时间路由分片：避免为「最近 N 条」解密全部 message_*.db
     let (shards, scanned) = find_msg_shards(db, names, &username, eff_since, eff_until).await?;
     if shards.is_empty() {
-        anyhow::bail!("找不到 {} 的消息记录", display);
+        anyhow::bail!(
+            "找不到 {} 的消息记录（已扫描 {} 个消息分片）",
+            display,
+            scanned
+        );
     }
 
     let mut all_msgs: Vec<Value> = Vec::new();
@@ -1310,25 +1314,48 @@ async fn find_msg_shards(
     let mut results: Vec<MessageShard> = Vec::new();
     let mut meta_dirty = false;
 
-    for rel_key in &ordered {
-        let src_path = db
-            .db_dir()
-            .join(rel_key.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let src_mtime = super::shard_meta::source_mtime_ns(&src_path);
-        let entry = meta_file.shards.get(rel_key);
-        if !super::shard_meta::may_overlap(entry, src_mtime, &table_name, since, until) {
-            continue;
+    // 两趟：先用 meta 快速路由；若整趟都没命中，则忽略时间元数据强制重扫一遍。
+    // 元数据只是加速手段，不能因为滞后导致「有消息却报找不到」。
+    for attempt in 0..2 {
+        let force = attempt == 1;
+        if force {
+            eprintln!(
+                "[shard] 时间元数据未命中表 {}，强制重扫 {} 个消息分片",
+                table_name,
+                ordered.len()
+            );
         }
-        if entry
-            .map(|e| e.missing_tables.iter().any(|t| t == &table_name))
-            .unwrap_or(false)
-            && entry
-                .map(|e| e.source_mtime_ns == src_mtime || e.source_mtime_ns == 0)
-                .unwrap_or(false)
-        {
-            // 上次确认该 talker 表不在此分片，且源文件未变
-            continue;
-        }
+
+        for rel_key in &ordered {
+            let src_path = db
+                .db_dir()
+                .join(rel_key.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let (src_mtime, wal_mtime) = super::shard_meta::source_mtimes(&src_path);
+            let entry = meta_file.shards.get(rel_key);
+            if !force && !super::shard_meta::may_overlap(
+                entry,
+                src_mtime,
+                wal_mtime,
+                &table_name,
+                since,
+                until,
+            ) {
+                continue;
+            }
+            if !force
+                && entry
+                    .map(|e| e.missing_tables.iter().any(|t| t == &table_name))
+                    .unwrap_or(false)
+                && entry
+                    .map(|e| {
+                        (e.source_mtime_ns == src_mtime || e.source_mtime_ns == 0)
+                            && e.wal_mtime_ns == wal_mtime
+                    })
+                    .unwrap_or(false)
+            {
+                // 上次确认该 talker 表不在此分片，且主库/WAL 都未变
+                continue;
+            }
 
         let opened = match db.open_query_conn(rel_key).await? {
             Some(v) => v,
@@ -1416,6 +1443,12 @@ async fn find_msg_shards(
                 max_ts: ts,
                 cache_mode,
             });
+        }
+        }
+
+        // 有命中就结束；第二趟（force）无论结果如何都结束
+        if !results.is_empty() || force {
+            break;
         }
     }
 
@@ -1518,22 +1551,24 @@ fn query_messages_conn(
 
     let params_ref: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params_ref.as_slice(), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                get_content_bytes(row, 4),
-                row.get::<_, i64>(5).unwrap_or(0),
-            ))
-        })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>();
+    let mut rows_iter = stmt.query_map(params_ref.as_slice(), |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            get_content_bytes(row, 4),
+            row.get::<_, i64>(5).unwrap_or(0),
+        ))
+    })?;
 
+    // 流式逐行消费，避免 appmsg 分支将整表 BLOB 一次性 collect 进内存导致峰值暴涨
     let mut result = Vec::new();
-    for (local_id, local_type, ts, real_sender_id, content_bytes, ct) in rows {
+    for row in rows_iter.by_ref() {
+        let (local_id, local_type, ts, real_sender_id, content_bytes, ct) = match row {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
         let content = decompress_message(&content_bytes, ct);
         let sender_username = sender_username(real_sender_id, &content, is_group, chat_username, &id2u);
         let sender = sender_label(
@@ -1626,22 +1661,24 @@ fn search_in_table(
 
     let params_ref: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params_ref.as_slice(), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                get_content_bytes(row, 4),
-                row.get::<_, i64>(5).unwrap_or(0),
-            ))
-        })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>();
+    let mut rows_iter = stmt.query_map(params_ref.as_slice(), |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            get_content_bytes(row, 4),
+            row.get::<_, i64>(5).unwrap_or(0),
+        ))
+    })?;
 
+    // 流式逐行消费，避免 appmsg 分支将整表 BLOB 一次性 collect 进内存导致峰值暴涨
     let mut result = Vec::new();
-    for (local_id, local_type, ts, real_sender_id, content_bytes, ct) in rows {
+    for row in rows_iter.by_ref() {
+        let (local_id, local_type, ts, real_sender_id, content_bytes, ct) = match row {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
         let content = decompress_message(&content_bytes, ct);
         let sender_username = sender_username(real_sender_id, &content, is_group, chat_username, &id2u);
         let sender = sender_label(
@@ -3278,43 +3315,56 @@ pub async fn q_unread(
     // 无 filter 时保留 LIMIT，避免重度用户的大量未读会话拖慢默认路径。
     let has_filter = filter_set.is_some();
     let limit_val = limit;
-    let rows: Vec<(String, i64, Vec<u8>, i64, i64, String, String)> =
-        tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&path)?;
-            let sql = if has_filter {
-                "SELECT username, unread_count, summary, last_timestamp,
+    let (rows, total_rows): (
+        Vec<(String, i64, Vec<u8>, i64, i64, String, String)>,
+        i64,
+    ) = tokio::task::spawn_blocking(move || {
+        let conn = Connection::open(&path)?;
+        let sql = if has_filter {
+            "SELECT username, unread_count, summary, last_timestamp,
                     last_msg_type, last_msg_sender, last_sender_display_name
              FROM SessionTable WHERE unread_count > 0
              ORDER BY last_timestamp DESC"
-            } else {
-                "SELECT username, unread_count, summary, last_timestamp,
+        } else {
+            "SELECT username, unread_count, summary, last_timestamp,
                     last_msg_type, last_msg_sender, last_sender_display_name
              FROM SessionTable WHERE unread_count > 0
              ORDER BY last_timestamp DESC LIMIT ?"
-            };
-            let mut stmt = conn.prepare(sql)?;
-            let map_row = |row: &rusqlite::Row<'_>| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1).unwrap_or(0),
-                    get_content_bytes(row, 2),
-                    row.get::<_, i64>(3).unwrap_or(0),
-                    row.get::<_, i64>(4).unwrap_or(0),
-                    row.get::<_, String>(5).unwrap_or_default(),
-                    row.get::<_, String>(6).unwrap_or_default(),
-                ))
-            };
-            let rows = if has_filter {
-                stmt.query_map([], map_row)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            } else {
-                stmt.query_map([limit_val as i64], map_row)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            Ok::<_, anyhow::Error>(rows)
-        })
-        .await??;
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1).unwrap_or(0),
+                get_content_bytes(row, 2),
+                row.get::<_, i64>(3).unwrap_or(0),
+                row.get::<_, i64>(4).unwrap_or(0),
+                row.get::<_, String>(5).unwrap_or_default(),
+                row.get::<_, String>(6).unwrap_or_default(),
+            ))
+        };
+        let rows = if has_filter {
+            stmt.query_map([], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map([limit_val as i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        // 无 filter 时用 COUNT(*) 拿真实未读总数；有 filter 时在下方全量计数。
+        let total: i64 = if has_filter {
+            0
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM SessionTable WHERE unread_count > 0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?
+        };
+        Ok::<_, anyhow::Error>((rows, total))
+    })
+    .await??;
 
+    let mut matched_total = total_rows;
     let mut results = Vec::new();
     let mut group_nickname_cache: HashMap<String, HashMap<String, String>> = HashMap::new();
     for (username, unread, summary_bytes, ts, msg_type, sender, sender_name) in rows {
@@ -3323,8 +3373,12 @@ pub async fn q_unread(
             if !set.contains(chat_type) {
                 continue;
             }
+            matched_total += 1;
         }
         if results.len() >= limit {
+            if has_filter {
+                continue;
+            }
             break;
         }
 
@@ -3358,7 +3412,7 @@ pub async fn q_unread(
             "time": fmt_time(ts, "%m-%d %H:%M"),
         }));
     }
-    let total = results.len();
+    let total = matched_total;
     let latest_ts = results
         .first()
         .and_then(|v| v.get("timestamp"))
@@ -4892,7 +4946,7 @@ pub async fn q_biz_articles(
         }
     }
 
-    // 3. 进行数据库查询
+    // 3. 进行数据库查询（流式解压解析，避免全部分片全部行的 BLOB 同时驻留内存）
     let biz_paths3 = biz_paths;
     let since2 = since;
     let until2 = until;
@@ -4903,9 +4957,9 @@ pub async fn q_biz_articles(
             .collect()
     });
 
-    let rows: Vec<(String, i64, i64, Vec<u8>, i64)> = tokio::task::spawn_blocking(move || {
+    let mut articles: Vec<BizArticle> = tokio::task::spawn_blocking(move || {
         let re = regex::Regex::new(r"^Msg_[0-9a-f]{32}$").unwrap();
-        let mut all_rows: Vec<(String, i64, i64, Vec<u8>, i64)> = Vec::new();
+        let mut articles: Vec<BizArticle> = Vec::new();
 
         for biz_path in biz_paths3 {
             let conn = Connection::open(&biz_path)?;
@@ -4956,38 +5010,35 @@ pub async fn q_biz_articles(
                 let params_ref: Vec<&dyn rusqlite::types::ToSql> =
                     params.iter().map(|p| p.as_ref()).collect();
                 if let Ok(mut inner_stmt) = conn.prepare(&sql) {
-                    let msg_rows: Vec<_> = inner_stmt
-                        .query_map(params_ref.as_slice(), |row| {
-                            Ok((
-                                username.clone(),
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, i64>(1).unwrap_or(0),
-                                get_content_bytes(row, 2),
-                                0i64,
-                            ))
-                        })
-                        .map(|it| it.filter_map(|r| r.ok()).collect())
-                        .unwrap_or_default();
-                    all_rows.extend(msg_rows);
+                    if let Ok(rows) = inner_stmt.query_map(params_ref.as_slice(), |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1).unwrap_or(0),
+                            get_content_bytes(row, 2),
+                        ))
+                    }) {
+                        // 逐行流式解压解析，避免把整表 message_content BLOB 全部物化进内存
+                        for row in rows {
+                            let (recv_time, ct, content_bytes) = match row {
+                                Ok(r) => r,
+                                Err(_) => continue,
+                            };
+                            let content = decompress_message(&content_bytes, ct);
+                            if content.is_empty() {
+                                continue;
+                            }
+                            let items = parse_biz_xml_items(recv_time, &username, &content);
+                            articles.extend(items);
+                        }
+                    }
                 }
             }
         }
-        Ok::<_, anyhow::Error>(all_rows)
+        Ok::<_, anyhow::Error>(articles)
     })
     .await??;
 
-    // 4. 解压并解析 XML
-    let mut articles: Vec<BizArticle> = Vec::new();
-    for (username, recv_time, ct, content_bytes, _) in rows {
-        let content = decompress_message(&content_bytes, ct);
-        if content.is_empty() {
-            continue;
-        }
-        let items = parse_biz_xml_items(recv_time, &username, &content);
-        articles.extend(items);
-    }
-
-    // 5. 按 pub_time DESC 排序
+    // 4. 按 pub_time DESC 排序
     articles.sort_by_key(|a| std::cmp::Reverse(a.pub_time));
 
     // --unread 语义 A：每个公众号只保留最新 1 篇（已按 pub_time 排序，取首条即可）

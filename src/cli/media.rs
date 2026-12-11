@@ -58,10 +58,22 @@ pub fn cmd_voice_export(svr_id: i64, chat: Option<String>, output: String) -> Re
             continue;
         }
 
-        let blob: Option<Vec<u8>> = if let Some(ref chat_name) = chat {
+        // VoiceInfo.chat_name_id 是整型 rowid（对应 Name2Id 表），先解析成 id 再查询
+        let chat_id: Option<i64> = if let Some(ref chat_name) = chat {
+            conn.query_row(
+                "SELECT rowid FROM Name2Id WHERE user_name = ?1 LIMIT 1",
+                [chat_name],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        let blob: Option<Vec<u8>> = if let (Some(_), Some(chat_id)) = (chat.as_ref(), chat_id) {
             conn.query_row(
                 "SELECT voice_data FROM VoiceInfo WHERE svr_id = ?1 AND chat_name_id = ?2 LIMIT 1",
-                rusqlite::params![svr_id, chat_name],
+                rusqlite::params![svr_id, chat_id],
                 |r| r.get(0),
             )
             .ok()

@@ -47,8 +47,16 @@ pub fn apply_wal(wal_path: &Path, out_path: &Path, enc_key: &[u8; 32]) -> Result
 
         pos += frame_size;
 
-        // 跳过无效页码
-        if pgno == 0 || pgno > 1_000_000 {
+        // 跳过无效页码（pgno=0 为未用帧，静默跳过）。
+        // 上限取 1<<24 页（4096B × 16M = 64GB），避免超 4GB 大库的高页码帧被静默丢弃。
+        if pgno == 0 {
+            continue;
+        }
+        if pgno > (1 << 24) {
+            eprintln!(
+                "[wal] 警告：跳过可疑 WAL 帧 pgno={}（超出 64GB 上界，疑似损坏）",
+                pgno
+            );
             continue;
         }
         // salt 不匹配的帧属于已检查点或旧事务

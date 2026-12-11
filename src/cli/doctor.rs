@@ -3,6 +3,7 @@
 use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use crate::config;
@@ -279,17 +280,29 @@ fn run_checks() -> Vec<Check> {
         });
     }
 
-    // daemon sock
-    let sock = config::sock_path();
+    // daemon 存活检测：通过 IPC ping 而非 socket 文件存在性。
+    // Windows 下 daemon 用 named pipe（无 sock 文件），Unix 下 socket 残留也能正确识别。
+    let daemon_alive = super::transport::is_alive();
     out.push(Check {
-        name: "daemon socket".into(),
-        ok: sock.exists(),
-        detail: if sock.exists() {
-            sock.display().to_string()
+        name: "daemon 状态".into(),
+        ok: daemon_alive,
+        detail: if daemon_alive {
+            #[cfg(unix)]
+            {
+                format!("运行中（{}）", config::sock_path().display())
+            }
+            #[cfg(windows)]
+            {
+                "运行中（\\\\.\\pipe\\wx-cli-daemon）".to_string()
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                "运行中".to_string()
+            }
         } else {
-            "未运行（首次查询会自动启动）".into()
+            "未运行（任意 wx 查询会自动启动）".into()
         },
-        fix: Some("wx sessions 或 wx daemon start".into()),
+        fix: Some("运行任意 wx 查询（如 wx sessions）自动拉起 daemon".into()),
     });
 
     out
@@ -339,16 +352,7 @@ fn format_missing_preview(items: &[scanner::MissingDb], max: usize) -> String {
 }
 
 fn find_wechat_pid() -> Option<u32> {
-    let out = Command::new("pgrep").args(["-x", "WeChat"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .parse()
-        .ok()
+    scanner::find_wechat_pids().into_iter().next()
 }
 
 fn read_key_for(keys_path: &Path, rel: &str) -> Option<String> {

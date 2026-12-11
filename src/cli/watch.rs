@@ -101,16 +101,19 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
         }
         last_mtime = mt;
 
-        let resp = transport::send(Request::NewMessages {
+        // 偶发错误（daemon 重启中 / 单次查询失败）不应带崩整个 watch 循环
+        let resp = match transport::send(Request::NewMessages {
             state: Some(state.clone()),
             limit,
             with_meta: false,
             debug_source: false,
-        })?;
-        if !resp.ok {
-            eprintln!("watch error: {}", resp.error.unwrap_or_default());
-            continue;
-        }
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("watch 查询失败（继续轮询）: {:#}", e);
+                continue;
+            }
+        };
 
         if let Some(obj) = resp.data.get("new_state").and_then(|v| v.as_object()) {
             state = obj

@@ -30,7 +30,8 @@ pub fn cmd_key_list(json: bool, show_secrets: bool) -> Result<()> {
             if enc.is_empty() {
                 continue;
             }
-            let preview = format!("{}…", &enc[..enc.len().min(12)]);
+            // 按字符边界截断，避免手工编辑过的 keys 文件含多字节 UTF-8 时切片 panic
+            let preview = format!("{}…", enc.chars().take(12).collect::<String>());
             known.push(KeyEntry {
                 db_name: k.replace('\\', "/"),
                 enc_key: enc.clone(),
