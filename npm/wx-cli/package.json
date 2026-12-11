@@ -1,6 +1,6 @@
 {
   "name": "@jackwener/wx-cli",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Query your local WeChat data from the command line. Designed for LLM agent tool calls.",
   "bin": {
     "wx": "bin/wx.js"
@@ -13,11 +13,11 @@
     "install.js"
   ],
   "optionalDependencies": {
-    "@jackwener/wx-cli-darwin-arm64": "0.6.3",
-    "@jackwener/wx-cli-darwin-x64": "0.6.3",
-    "@jackwener/wx-cli-linux-x64": "0.6.3",
-    "@jackwener/wx-cli-linux-arm64": "0.6.3",
-    "@jackwener/wx-cli-win32-x64": "0.6.3"
+    "@jackwener/wx-cli-darwin-arm64": "0.6.4",
+    "@jackwener/wx-cli-darwin-x64": "0.6.4",
+    "@jackwener/wx-cli-linux-x64": "0.6.4",
+    "@jackwener/wx-cli-linux-arm64": "0.6.4",
+    "@jackwener/wx-cli-win32-x64": "0.6.4"
   },
   "engines": {
     "node": ">=14"
