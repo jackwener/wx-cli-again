@@ -152,17 +152,38 @@ pub fn scan_keys_with_options(
     let mut seen_extra: HashSet<String> = HashSet::new();
 
     // ── Phase 1: 进程内存扫描（需要 task_for_pid） ─────────────────────
+    //
+    // 拿不到 task port 时**不中断**：Hardened Runtime + SIP 下 `task_for_pid`
+    // 可能返回 kr=5（taskgated 拒绝，即使 root 也会被拒），但 root 下的
+    // LLDB hook 走另一条授权路径（debugserver），仍可能抓到 key。
+    // 此处 bail 会让 Phase 2 永远没机会执行 —— 降级为警告。
     if is_root {
-        let task = obtain_task_port(pid, signature)?;
-        eprintln!("Got task port: {}", task);
-        eprintln!("扫描进程内存寻找密钥（x'hex' + salt 邻接）...");
-        let scanned = scan_memory(task, &salt_bytes, &mut raw_keys, &mut extra_keys, &mut seen_extra)?;
-        eprintln!(
-            "内存扫描完成：x'hex' 候选 {} 个，salt 邻接候选 {} 个（读取约 {:.1} MB）",
-            raw_keys.len(),
-            extra_keys.len(),
-            scanned as f64 / (1024.0 * 1024.0)
-        );
+        match obtain_task_port(pid, signature) {
+            Ok(task) => {
+                eprintln!("Got task port: {}", task);
+                eprintln!("扫描进程内存寻找密钥（x'hex' + salt 邻接）...");
+                let scanned = scan_memory(
+                    task,
+                    &salt_bytes,
+                    &mut raw_keys,
+                    &mut extra_keys,
+                    &mut seen_extra,
+                )?;
+                eprintln!(
+                    "内存扫描完成：x'hex' 候选 {} 个，salt 邻接候选 {} 个（读取约 {:.1} MB）",
+                    raw_keys.len(),
+                    extra_keys.len(),
+                    scanned as f64 / (1024.0 * 1024.0)
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "内存扫描不可用（{}）\n\
+                     继续尝试 LLDB hook（root 下 lldb 走 debugserver 路径，仍可能成功）…",
+                    e
+                );
+            }
+        }
     } else {
         eprintln!(
             "当前非 root：跳过 Mach 内存扫描。若 WeChat 为 ad-hoc 签名，将仅依赖 LLDB hook。"
@@ -533,18 +554,29 @@ fn hook_keys_via_lldb(pid: libc::pid_t, seconds: u64, allow_user: bool) -> Resul
             break;
         }
         if let Some(status) = child.try_wait()? {
-            if !status.success() && !keys_path.exists() {
-                let mut stderr = String::new();
-                if let Some(mut s) = child.stderr.take() {
-                    use std::io::Read;
-                    let _ = s.read_to_string(&mut stderr);
+            if !status.success() {
+                // keys 文件是预创建的空文件，不能用 !keys_path.exists() 判断成败：
+                // attach 被拒时 lldb 非零退出，这里必须把真实 stderr 透出来，
+                // 否则会被误报成“LLDB hook 捕获到 0 个 key”。
+                let has_keys = std::fs::read_to_string(&keys_path)
+                    .map(|c| c.lines().any(|l| l.trim().len() == 64))
+                    .unwrap_or(false);
+                if !has_keys {
+                    let mut stderr = String::new();
+                    if let Some(mut s) = child.stderr.take() {
+                        use std::io::Read;
+                        let _ = s.read_to_string(&mut stderr);
+                    }
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    let detail: String = stderr.chars().take(400).collect();
+                    bail!(
+                        "lldb 退出异常（大概率 attach 被拒）：{} {}\n\
+                         常见修复：1) Developer Mode 未开启 → sudo DevToolsSecurity -enable 后重启；\
+                         2) 终端缺「开发者工具」TCC 权限 → 系统设置 → 隐私与安全性 → 开发者工具",
+                        status,
+                        detail
+                    );
                 }
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                bail!(
-                    "lldb 退出异常: {} {}",
-                    status,
-                    stderr.chars().take(400).collect::<String>()
-                );
             }
             break;
         }

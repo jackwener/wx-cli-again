@@ -3,7 +3,7 @@
 /// 通过 /proc/<pid>/maps 枚举内存区域，
 /// 通过 /proc/<pid>/mem 读取内存内容，
 /// 搜索 x'<64hex><32hex>' 格式的 SQLCipher 密钥
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -13,9 +13,12 @@ use super::{
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
-/// 查找 WeChat 进程 PID
-fn find_wechat_pid() -> Option<u32> {
-    let proc_dir = std::fs::read_dir("/proc").ok()?;
+/// 查找所有 WeChat/Weixin 进程 PID
+pub(super) fn find_wechat_pids() -> Vec<u32> {
+    let mut pids = Vec::new();
+    let Ok(proc_dir) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
     for entry in proc_dir.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -28,12 +31,17 @@ fn find_wechat_pid() -> Option<u32> {
             let comm = comm.trim().to_lowercase();
             if comm == "wechat" || comm == "weixin" {
                 if let Ok(pid) = name_str.parse::<u32>() {
-                    return Some(pid);
+                    pids.push(pid);
                 }
             }
         }
     }
-    None
+    pids
+}
+
+/// 查找 WeChat 进程 PID
+fn find_wechat_pid() -> Option<u32> {
+    find_wechat_pids().into_iter().next()
 }
 
 /// 解析 /proc/<pid>/maps 文件，返回可读的内存区域 (start, end)
