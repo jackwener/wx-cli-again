@@ -205,12 +205,12 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     {
         println!();
         println!("[macOS] 说明：");
-        println!("  · SIP 无需关闭；wx-cli 不会自动 ad-hoc 重签 WeChat.app。");
+        println!("  · wx-cli 不会自动 ad-hoc 重签 WeChat.app（避免破坏 TCC 权限）。");
         println!(
-            "  · 官网部分 4.x 包本身已是 ad-hoc，可直接用户态 LLDB hook，无需 sudo 重签。"
+            "  · 官方 Hardened Runtime 包在现代 macOS 下建议关闭 SIP 调试保护（恢复模式执行 csrutil enable --without debug 或 csrutil disable）。"
         );
         println!(
-            "  · 官方 Hardened Runtime 包：内存扫描请 sudo；补冷分片用 --hook-seconds。"
+            "  · 密钥落盘 ~/.wx-cli/all_keys.json 后，日常查询无需 sudo，也不再依赖附加微信进程。"
         );
     }
 

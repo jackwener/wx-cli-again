@@ -49,7 +49,7 @@ Authority=...Apple...
 
 **原因**: App Store 下载或官方 DMG 安装，未经修改。
 
-**权限要求**: `sudo` + 本机 GUI 终端 + TCC "开发者工具"授权。SSH **不可行**。
+**权限要求（重要修正）**: 在**现代 macOS（Ventura / Sonoma / Sequoia 等）+ 开启完整 SIP** 下，由于 SIP 包含调试保护（`CSR_ALLOW_TASK_FOR_PID`），只要官方微信带有 `flags=0x10000(runtime)` 且无 `com.apple.security.get-task-allow`，内核 `macOSTaskPolicy` 会**同时拦截** `task_for_pid()`（`kr=5`）与 `lldb`/`debugserver`，即使本机 GUI Terminal + `sudo` + TCC「开发者工具」授权也通常失败（详见 Issue #1 / #21）。**最稳妥且无副作用的做法是在恢复模式关闭 SIP 调试保护（`csrutil enable --without debug`）或完整关闭 SIP**；下表 Catalina/Big Sur 的成功记录仅代表早期 macOS。
 
 ```
 taskgated 检查流程:
@@ -193,7 +193,7 @@ open /Applications/WeChat.app
 | "需要给终端开发者工具权限" | ⚠️ 仅当目标 App 有 hardened runtime 时才需要 |
 | "SSH 下永远无法提取密钥" | ❌ 目标 App 是 ad-hoc 签名时，SSH sudo 可以 |
 | "macOS 版本决定了能否 SSH 调试" | ❌ 主要取决于目标 App 的签名状态 |
-| "SIP 阻止了调试微信" | ❌ SIP 只保护系统进程，微信不受 SIP 保护 |
+| "SIP 与调试微信完全无关" | ❌ 不准确：SIP 包含 `CSR_ALLOW_TASK_FOR_PID` 调试保护；现代 macOS 开启完整 SIP 时，`macOSTaskPolicy` 会拦截对官方 Hardened Runtime 微信的 `task_for_pid` 与 `lldb` 附加。建议恢复模式执行 `csrutil enable --without debug` 或关闭 SIP |
 | "加了 sshd 到 FDA 就行" | ❌ 还需要加 `sshd-keygen-wrapper`，且要重连 SSH |
 | "微信开着也能重签名" | ❌ 运行中的 binary/dylib 被占用，codesign 会失败 |
 
@@ -313,8 +313,8 @@ codesign --force --deep --sign - /Applications/WeChat.app
 
 彻底不弹：
 - 把 `/Applications/WeChat.app` 恢复成官方签名（重装官方 WeChat 包），不再执行 `codesign --force --deep --sign -`
-- 这一步只是放弃**当前依赖 ad-hoc 重签的默认路径**，并不等于放弃 macOS memory-scan：在本机 GUI Terminal 下、对 Terminal.app 授予「开发者工具」TCC 权限后，`task_for_pid` 对 Apple 官方签名（hardened runtime）的 WeChat 应当仍能走通——参考 §一 实测表里的"Apple 签名 + 本机 Terminal sudo = ✅"
-- ⚠️ 实测覆盖范围说明：§一 实测表里 "Apple 签名 + 本机 Terminal sudo ✅" 的两条实证只覆盖 macOS 10.15 (Catalina) 与 11.1 (Big Sur)；macOS 14 (Sonoma) / 15 (Sequoia) 上是否仍走通**未在本项目内实测**。如果你按这条路恢复官方签名后发现 init 走不通，请回到重签路径并接受本节描述的弹窗副作用
+- 彻底避免重签副作用的**推荐方案**：恢复官方签名 WeChat，并在恢复模式关闭 SIP 调试保护（`csrutil enable --without debug`）或完整关闭 SIP。内核放行调试附加后，既不用改微信签名、不会破坏 TCC 或触发跨容器弹窗，微信更新也不受影响。
+- ⚠️ 实测说明：§一 实测表里 "Apple 签名 + 本机 Terminal sudo ✅" 仅在 macOS 10.15 / 11.1 实测过；在现代 macOS（13 / 14 / 15+）开启完整 SIP 时，官方 Hardened Runtime 微信通常会被 `macOSTaskPolicy` 同时拦截 `task_for_pid` 与 `lldb`（参见 Issue #21）。如果不关 SIP 又使用官方原版微信，就只能退回重签路径并接受本节描述的弹窗副作用。
 - 真正受限的场景是 SSH 远程 + Apple 签名 WeChat：`sshd` 拿不到 TCC 开发者工具授权，这时才必须走重签路径
 
 长期方向：

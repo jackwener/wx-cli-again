@@ -122,12 +122,29 @@ curl -fsSL https://raw.githubusercontent.com/botiverse/wx-cli/main/install.sh | 
 
 ### 新用户要做什么 / 不要做什么
 
+> **macOS 重要提示：首次提取密钥强烈建议关闭 SIP**（推荐在恢复模式执行 `csrutil enable --without debug` 仅关闭调试保护，或直接 `csrutil disable`）。
+>
+> 在**现代 macOS + 开启完整 SIP + 官方原版微信**（带 Hardened Runtime `flags=0x10000(runtime)` 且无 `get-task-allow`）下，系统内核 `macOSTaskPolicy` 会同时拦截 `task_for_pid()` 与 `lldb` / `debugserver`，即使在本机 GUI Terminal 下用 `sudo` 也大概率失败（参见 Issue #1 / #21）。**仅当你的微信本身已是 ad-hoc 签名（无 Hardened Runtime）时，不关 SIP 才能直接成功。**
+
 | | macOS 新用户 |
 |--|--|
+| **强烈建议** | 关闭 SIP 调试保护（恢复模式执行 `csrutil enable --without debug`，或直接 `csrutil disable`）—— 无需改微信签名、不破坏 TCC、微信升级不受影响 |
 | **需要** | 微信 4.x 已安装并**登录**；从**本机 GUI Terminal**（Terminal.app / iTerm 等，不要用 SSH）执行 `sudo wx init` |
-| **不需要** | **关闭 SIP** |
-| **不需要** | 预先 `codesign` / ad-hoc **重签微信**（默认路径不会改 WeChat.app） |
-| **init 之后** | 日常 `wx sessions` / `history` 等**无需 sudo**，也**不要求微信一直开着** |
+| **不建议** | 自行 `codesign` / ad-hoc **重签官方微信**（虽可绕过 Hardened Runtime，但会导致截图/麦克风/摄像头 TCC 静默失效、频繁弹「微信想访问其他 App 的数据」、且微信更新即失效） |
+| **init 之后** | 密钥落盘 `~/.wx-cli/all_keys.json` 后，日常 `wx sessions` / `history` 等**无需 sudo**、**不要求微信一直开着**；若不想长期关 SIP，取完密钥后也可重新开启（直到微信新切分片需补 key） |
+
+可先自查你本机微信的签名状态：
+
+```bash
+codesign -dvv /Applications/WeChat.app 2>&1 | grep -E "Authority|Signature|flags"
+codesign -d --entitlements :- /Applications/WeChat.app 2>&1 | grep get-task-allow
+```
+
+| 你的环境 | 不关 SIP 能否取钥？ | 说明 |
+|---|---|---|
+| **官方原版微信**（`flags=0x10000(runtime)`，无 `get-task-allow`）+ **现代 macOS + SIP 开** | **❌ 基本必败** | `task_for_pid` 报 `kr=5`，`lldb` 同样被 `macOSTaskPolicy` 拒绝 |
+| **ad-hoc 签名微信**（如打过补丁 / 已重签，无 `runtime`）+ **SIP 开** | **✅ 可行** | 无 Hardened Runtime，内核放行附加；但自行重签官方微信副作用大 |
+| **官方原版微信** + **关闭 SIP 调试保护**（`csrutil enable --without debug`）或 **关闭 SIP** | **✅ 推荐** | 内核放行调试附加，不改 WeChat.app、无 TCC 副作用、微信升级不失效 |
 
 ### 初始化（只需一次）
 
@@ -136,23 +153,24 @@ curl -fsSL https://raw.githubusercontent.com/botiverse/wx-cli/main/install.sh | 
 **macOS**
 
 ```bash
-# 必须：本机 GUI Terminal + sudo（系统可能提示授予「开发者工具」权限，请允许）
+# 推荐：先在恢复模式执行 csrutil enable --without debug（或 csrutil disable）
+# 然后在本机 GUI Terminal 下执行 sudo wx init
 sudo wx init
 
 # 若提示缺分片密钥 / meta.unknown_shards 非空：加长 hook，等待期间在微信里点开相关聊天
 sudo wx key extract --hook-seconds 90
 ```
 
-`wx init` 两阶段取密钥（**都不依赖关 SIP**）：
+`wx init` 两阶段取密钥（都依赖内核允许附加微信进程）：
 
-1. 进程内存扫描（`x'key+salt'` + salt 邻接）
+1. 进程内存扫描（`task_for_pid` 扫 `x'key+salt'` + salt 邻接）
 2. LLDB hook `CCCryptorCreate`，补齐尚未加载进内存的 per-DB AES key
 
 说明：
 
-- 官方 **Hardened Runtime** 包：本机 Terminal + `sudo` 即可；若失败，到「系统设置 → 隐私与安全性 → 开发者工具」里勾选你的终端。
-- 部分官网 4.x 本身已是 **ad-hoc**：用户态 LLDB 往往也能工作。
-- **不要**默认对 WeChat 做 ad-hoc 重签：会打乱 TCC 权限、公众号/截图可能异常。仅当 SSH 等无 GUI 场景下 `task_for_pid` 仍失败时，才考虑有副作用的重签；详见 [macOS 权限指南](docs/macos-permission-guide.md)。
+- **官方 Hardened Runtime 包**：**强烈建议关闭 SIP 调试保护**（`csrutil enable --without debug`）或完整关闭 SIP；仅靠本机 Terminal + `sudo` +「开发者工具」TCC 在现代 macOS 上通常仍会被 `macOSTaskPolicy` 拦截。
+- **已是 ad-hoc 签名的 4.x 包**：不关 SIP 往往也能跑通（部分甚至用户态 LLDB 即可）。
+- **不建议**默认对官方 WeChat 做 ad-hoc 重签：会打乱 TCC 权限、触发频繁跨容器访问弹窗且微信更新即失效；详见 [macOS 权限指南](docs/macos-permission-guide.md)。
 
 **Linux**
 
@@ -199,7 +217,7 @@ wx key set message/message_1.db <64hex>   # 手动写入并校验
 ```
 
 补密钥统一用 **`sudo wx key extract --hook-seconds 90`**（不要用裸的 `wx init --force` 当主路径）。  
-取钥**不需要关闭 SIP**；需本机 GUI Terminal +（Hardened Runtime 包）sudo。
+macOS 官方原版微信（Hardened Runtime）建议先关闭 SIP 调试保护（`csrutil enable --without debug`）或完整关闭 SIP，并在本机 GUI Terminal 用 `sudo` 执行。
 
 ### 消息
 
@@ -403,7 +421,7 @@ daemon 首次解密后将数据库和 mtime 持久化到 `~/.wx-cli/cache/`。�
 
 之后 daemon **优先 SQLCipher 在线打开**加密库（无需全量预解密）；必要时才解密到 `~/.wx-cli/cache/` 并按 mtime / WAL 增量更新。
 
-macOS 取钥依赖本机 Terminal 的 `task_for_pid` / 调试能力，**与是否关闭 SIP 无关**（SIP 保护的是系统组件，不是「能不能读微信内存」的开关）。
+macOS 取钥依赖 `task_for_pid` / LLDB 调试附加能力。在现代 macOS 下，SIP 包含调试保护标志（`CSR_ALLOW_TASK_FOR_PID`）：当 SIP 开启且目标微信启用了 Hardened Runtime（`flags=0x10000(runtime)`）又无 `com.apple.security.get-task-allow` 时，内核 `macOSTaskPolicy` 会同时拦截 `task_for_pid` 与 `lldb`/`debugserver`。因此对官方原版微信**最好关闭 SIP 调试保护（`csrutil enable --without debug`）或完整关闭 SIP**（仅取钥阶段需要，密钥保存后日常查询不依赖）。
 
 ---
 
@@ -413,8 +431,8 @@ macOS 取钥依赖本机 Terminal 的 `task_for_pid` / 调试能力，**与是�
 |------|------|
 | `meta.unknown_shards` / doctor 缺关键分片 | `sudo wx key extract --hook-seconds 90`，等待时打开相关聊天 |
 | `wx --version` 偏旧 | `git pull && cargo build --release && cp target/release/wx ~/.local/bin/wx` |
-| 是否必须关 SIP？ | **否** |
-| 是否必须 ad-hoc 重签微信？ | **默认否**；仅 SSH/无 GUI 且 attach 失败时考虑 |
+| 是否需要关 SIP？ | **官方原版微信强烈建议关**（恢复模式执行 `csrutil enable --without debug` 或 `csrutil disable`）；仅微信已是 ad-hoc 签名时才可不关。密钥提取完成后日常查询不再依赖 |
+| 是否必须 ad-hoc 重签微信？ | **不建议**；关 SIP 调试保护后无需改签名、无 TCC 副作用。若坚持不关 SIP 且微信为官方 Hardened Runtime，才需在「重签微信（吃 TCC 副作用）」和「关 SIP」间二选一 |
 | daemon 无响应 | `wx daemon stop` 后任意查询会自动重启 |
 
 ---

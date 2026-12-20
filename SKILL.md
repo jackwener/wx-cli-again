@@ -27,8 +27,8 @@ description: "wx-cli — 从本地微信数据库查询聊天记录、联系人�
 
 ### macOS 新用户注意（常见误区）
 
-- **不需要关闭 SIP**
-- **不需要**预先 `codesign` / ad-hoc 重签 WeChat（默认路径不改 WeChat.app）
+- **强烈建议关闭 SIP**（推荐恢复模式 `csrutil enable --without debug` 仅关调试保护，或直接 `csrutil disable`）：现代 macOS + 官方 Hardened Runtime 微信在完整 SIP 开启时，`macOSTaskPolicy` 会同时拦截 `task_for_pid` 与 `lldb`；仅当微信本身已是 ad-hoc 签名时才可不关 SIP
+- **不建议**自行 `codesign` / ad-hoc 重签官方 WeChat（会破坏 TCC 权限并频繁弹窗；关闭 SIP 调试保护后完全无需改 WeChat.app）
 - **需要**本机 **GUI Terminal**（Terminal.app / iTerm 等），不要用 SSH 做首次 init
 - 系统若弹出「开发者工具」权限，请允许；也可到「系统设置 → 隐私与安全性 → 开发者工具」勾选终端
 
@@ -359,9 +359,9 @@ CHAT 参数支持昵称、备注名、微信 ID，模糊匹配。不确定准确
 
 ## 常见问题
 
-**是不是必须关 SIP？**：不是。SIP 开着即可；init 用本机 Terminal + sudo。
+**是不是必须关 SIP？**：官方原版微信（Hardened Runtime）在现代 macOS 下**强烈建议关闭 SIP 调试保护**（`csrutil enable --without debug`）或完整关闭 SIP，否则 `task_for_pid` 与 `lldb` 大概率都被内核 `macOSTaskPolicy` 拦截；仅当微信本身已是 ad-hoc 签名时才可不关 SIP。取完密钥后日常查询不再依赖。
 
-**是不是必须 ad-hoc 重签微信？**：默认不需要。只有 SSH / 无 GUI 且 attach 失败时才考虑，且有副作用。
+**是不是必须 ad-hoc 重签微信？**：不建议。关闭 SIP 调试保护后无需改微信签名、无 TCC 副作用；只有坚持不关 SIP 且微信是官方 Hardened Runtime 时才需要考虑重签（且有明显 TCC 副作用）。
 
 **微信重启后密钥失效 / 新分片没 key**：重新运行 `sudo wx key extract --hook-seconds 90`（微信必须正在运行；等待期间点开相关聊天）。
 

@@ -56,7 +56,7 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
         } else {
             println!(
                 "\n存在未通过项。补密钥：{}\n\
-                 （本机 GUI Terminal + 等待时打开相关聊天；SIP 无需关闭）",
+                 （本机 GUI Terminal + 等待时打开相关聊天；官方原版微信在现代 macOS 下建议关闭 SIP 调试保护）",
                 config::RECOMMENDED_KEY_EXTRACT
             );
         }
@@ -78,7 +78,7 @@ fn run_checks() -> Vec<Check> {
         fix: Some("请先登录并保持微信运行".into()),
     });
 
-    // SIP — 非致命；状态仅供参考
+    // SIP — 非致命；现代 macOS + 官方 Hardened Runtime 微信建议关闭调试保护
     #[cfg(target_os = "macos")]
     {
         let sip = Command::new("csrutil").arg("status").output().ok();
@@ -86,10 +86,10 @@ fn run_checks() -> Vec<Check> {
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
         let detail = if text.is_empty() {
-            "未知（取钥不依赖关闭 SIP；请用本机 Terminal + sudo）".into()
+            "未知（官方 Hardened Runtime 微信在现代 macOS 下建议关闭 SIP 调试保护：csrutil enable --without debug）".into()
         } else {
             format!(
-                "{} — 取钥看 task_for_pid/TCC，不依赖关 SIP",
+                "{} — 官方 Hardened Runtime 微信在现代 macOS 下建议关闭调试保护（csrutil enable --without debug 或关闭 SIP）",
                 text.trim()
             )
         };
