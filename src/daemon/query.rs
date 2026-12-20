@@ -5691,6 +5691,17 @@ pub async fn q_extract(
     Ok(report)
 }
 
+fn validate_sns_media_url(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        anyhow::bail!("朋友圈媒体 URL 仅支持 http:// 或 https://: {}", trimmed);
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("朋友圈媒体 URL 包含非法空白或控制字符");
+    }
+    Ok(())
+}
+
 fn detect_sns_media_format(data: &[u8]) -> &'static str {
     if data.starts_with(b"\xff\xd8\xff") {
         "jpg"
@@ -5801,15 +5812,23 @@ pub async fn q_sns_media_extract(
         (raw_url, seed_val, is_video, String::new())
     };
 
+    let download_url = download_url.trim().to_string();
+    validate_sns_media_url(&download_url)?;
+
     let output_path2 = output_path.clone();
     let report = tokio::task::spawn_blocking(move || -> Result<Value> {
         let out = std::process::Command::new("curl")
             .args([
                 "-fsSL",
+                "--proto",
+                "=http,https",
+                "--proto-redir",
+                "=http,https",
                 "--max-time",
                 "60",
                 "-A",
                 "MicroMessenger Client",
+                "--",
                 &download_url,
             ])
             .output()
@@ -5831,6 +5850,11 @@ pub async fn q_sns_media_extract(
             .with_context(|| format!("写出文件失败：{}", output_path2.display()))?;
         let fmt = detect_sns_media_format(&data);
         let actual_md5 = format!("{:x}", md5::compute(&data));
+        let md5_out = if expected_md5.is_empty() {
+            actual_md5.clone()
+        } else {
+            expected_md5
+        };
         Ok(json!({
             "kind": if video_mode { "video" } else { "image" },
             "tid": tid,
@@ -5839,8 +5863,8 @@ pub async fn q_sns_media_extract(
             "format": fmt,
             "output": output_path2.display().to_string(),
             "output_size": data.len(),
-            "md5": if expected_md5.is_empty() { actual_md5 } else { expected_md5 },
-            "actual_md5": format!("{:x}", md5::compute(&data)),
+            "md5": md5_out,
+            "actual_md5": actual_md5,
         }))
     })
     .await??;
@@ -6559,5 +6583,24 @@ mod sns_tests {
         assert_eq!(p.article.as_ref().unwrap()["account_username"], "gh_abc");
         assert_eq!(p.article.as_ref().unwrap()["url"], "https://mp.weixin.qq.com/s/test");
         assert_eq!(p.media[0]["enc_key"], "1949994344");
+    }
+
+    #[test]
+    fn sns_media_url_validation_restricts_to_http_https() {
+        assert!(validate_sns_media_url("https://szmmsns.qpic.cn/test.jpg").is_ok());
+        assert!(validate_sns_media_url("http://shzjwxsns.video.qq.com/v").is_ok());
+        assert!(validate_sns_media_url("file:///etc/passwd").is_err());
+        assert!(validate_sns_media_url("--output=/tmp/pwn").is_err());
+        assert!(validate_sns_media_url("https://example.com/a b").is_err());
+    }
+
+    #[test]
+    fn sns_media_format_detection_covers_common_headers() {
+        assert_eq!(detect_sns_media_format(b"\xff\xd8\xff\xe0"), "jpg");
+        assert_eq!(detect_sns_media_format(b"\x89PNG\r\n\x1a\n"), "png");
+        assert_eq!(detect_sns_media_format(b"GIF89a"), "gif");
+        assert_eq!(detect_sns_media_format(b"RIFF\x00\x00\x00\x00WEBP"), "webp");
+        assert_eq!(detect_sns_media_format(b"\x00\x00\x00\x20ftypisom"), "mp4");
+        assert_eq!(detect_sns_media_format(b"unknown"), "bin");
     }
 }
