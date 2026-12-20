@@ -221,6 +221,7 @@ pub(crate) fn verify_aes_key(aes_key: &[u8; 16], templates: &[[u8; 16]]) -> bool
             .all(|template| decrypt_template_block(aes_key, template).is_some())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ascii_alnum_candidates<'a>(buf: &'a [u8], len: usize) -> Vec<&'a [u8]> {
     let re = match len {
         16 => regex16(),
@@ -306,11 +307,13 @@ fn decrypt_template_block(aes_key: &[u8; 16], ciphertext: &[u8; 16]) -> Option<&
     (format != "bin").then_some(format)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn regex16() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"[A-Za-z0-9]{16}").unwrap())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn regex32() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"[A-Za-z0-9]{32}").unwrap())
