@@ -178,6 +178,26 @@ fn meta_for_global_query(
     }
 }
 
+async fn session_exists(db: &DbCache, username: &str) -> bool {
+    let Ok(Some(path)) = db.get("session/session.db").await else {
+        return false;
+    };
+    let username = username.to_string();
+    tokio::task::spawn_blocking(move || -> bool {
+        let Ok(conn) = Connection::open(&path) else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT 1 FROM SessionTable WHERE username = ?1 LIMIT 1",
+            [&username],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
 async fn session_last_timestamp(db: &DbCache, username: &str) -> Option<i64> {
     let path = match db.get("session/session.db").await {
         Ok(Some(path)) => path,
@@ -397,40 +417,14 @@ pub async fn q_history(
     with_meta: bool,
     debug_source: bool,
 ) -> Result<Value> {
-    // `wx sessions` 会列出一些没有联系人记录的占位/系统会话（如
-    // brandservicesessionholder、企业微信 *@qy_g 实体）。satellite 的 wechat pack
-    // 会对每个会话 username 原样调用 `wx history`；对这类无法解析成联系人的 username
-    // 返回空结果（exit 0）而非报错，避免整轮同步因一个占位会话而失败。交互式使用时，
-    // 对一个无法解析的名字返回 count:0 也比硬报错更不突兀。
+    // `wx sessions` 会列出没有联系人记录的占位/系统/企业微信会话（如
+    // brandservicesessionholder、*@qy_g）。若 chat 存在于 SessionTable，则按原始
+    // username 继续查分片（有消息则正常返回，无消息分片则返回空结果 exit 0）；
+    // 既不在 contact 也不在 session 的输入仍报错，避免静默吞掉拼写错误。
     let username = match resolve_username(chat, names) {
         Some(u) => u,
-        None => {
-            let windowed = since.is_some()
-                || until.is_some()
-                || after_ts.is_some()
-                || before_ts.is_some()
-                || msg_type.is_some();
-            let unknown_shards = current_unknown_shards(db, names);
-            let meta = meta_for_shards(
-                0,
-                &[],
-                0,
-                unknown_shards,
-                None,
-                windowed,
-                with_meta,
-                debug_source,
-            );
-            return Ok(json!({
-                "chat": chat,
-                "username": chat,
-                "is_group": false,
-                "chat_type": "unknown",
-                "count": 0,
-                "messages": [],
-                "meta": meta,
-            }));
-        }
+        None if session_exists(db, chat).await => chat.to_string(),
+        None => anyhow::bail!("找不到联系人: {}", chat),
     };
     let display = names.display(&username);
     let chat_type = chat_type_of(&username, names);
@@ -451,12 +445,10 @@ pub async fn q_history(
     // 按时间路由分片：避免为「最近 N 条」解密全部 message_*.db
     let (shards, scanned) = find_msg_shards(db, names, &username, eff_since, eff_until).await?;
     if shards.is_empty() {
-        // 联系人存在、但在该（可能被时间窗/游标收紧的）范围内没有任何消息分片。
-        // 这不是错误：返回空的 messages 列表（exit 0），让上层调用方（如
-        // personal-system-satellite 的 wechat pack：它对每个私聊都带 --since 调用
-        // `wx history`）能正常把「本窗口无新消息」当作空结果处理，而不是让整轮
-        // 同步因第一个久未联系的联系人而失败。
-        let windowed = since.is_some()
+        // 联系人/会话存在、但在当前时间窗或游标范围内没有任何消息分片：
+        // 返回空的 messages 列表（exit 0），避免遍历 `wx sessions` 的批量调用方中断。
+        let windowed = offset > 0
+            || since.is_some()
             || until.is_some()
             || after_ts.is_some()
             || before_ts.is_some()
@@ -2881,6 +2873,164 @@ mod timeline_helpers_tests {
         assert!(!timeline_can_early_stop(10, 10, Some(100), 100));
         // remaining strictly colder than heap floor → stop
         assert!(timeline_can_early_stop(10, 10, Some(100), 99));
+    }
+}
+
+#[cfg(test)]
+mod history_empty_tests {
+    use super::*;
+
+    async fn setup_session_cache(tag: &str, session_usernames: &[&str]) -> (DbCache, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "wx-cli-history-test-{}-{}-{:?}",
+            tag,
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let db_dir = root.join("db_storage");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(db_dir.join("session")).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let rel_key = "session/session.db".to_string();
+        let src_path = db_dir.join(&rel_key);
+        std::fs::write(&src_path, b"fake encrypted session db").unwrap();
+
+        let cached_hash = format!("{:x}", md5::compute(rel_key.as_bytes()));
+        let dec_path = cache_dir.join(format!("{}.db", cached_hash));
+        {
+            let conn = Connection::open(&dec_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE SessionTable (username TEXT, last_timestamp INTEGER);",
+            )
+            .unwrap();
+            for uname in session_usernames {
+                conn.execute(
+                    "INSERT INTO SessionTable (username, last_timestamp) VALUES (?1, ?2)",
+                    rusqlite::params![uname, 1_700_000_000i64],
+                )
+                .unwrap();
+            }
+        }
+
+        let db_mt = std::fs::metadata(&src_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let mtime_file = cache_dir.join("_mtimes.json");
+        std::fs::write(
+            &mtime_file,
+            serde_json::json!({
+                &rel_key: {
+                    "db_mt": db_mt,
+                    "wal_mt": 0u64,
+                    "path": dec_path.display().to_string(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut all_keys = HashMap::new();
+        all_keys.insert(rel_key, "00".repeat(32));
+        let db = DbCache::with_dirs(db_dir, cache_dir, mtime_file, all_keys)
+            .await
+            .unwrap();
+        (db, root)
+    }
+
+    fn empty_names() -> Names {
+        Names {
+            map: HashMap::new(),
+            md5_to_uname: HashMap::new(),
+            msg_db_keys: Vec::new(),
+            biz_msg_db_keys: Vec::new(),
+            verify_flags: HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn q_history_returns_empty_result_when_contact_has_no_shards() {
+        let (db, root) = setup_session_cache("no-shards", &["wxid_alice"]).await;
+        let mut names = empty_names();
+        names.map.insert("wxid_alice".into(), "Alice".into());
+
+        let res = q_history(
+            &db,
+            &names,
+            "Alice",
+            20,
+            10,
+            Some(1_700_000_000),
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+        )
+        .await
+        .expect("empty shard result should succeed");
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(res["chat"], "Alice");
+        assert_eq!(res["username"], "wxid_alice");
+        assert_eq!(res["count"], 0);
+        assert_eq!(res["messages"].as_array().unwrap().len(), 0);
+        assert_eq!(res["meta"]["status"], "windowed");
+    }
+
+    #[tokio::test]
+    async fn q_history_returns_empty_result_for_session_table_placeholder_without_contact() {
+        let (db, root) = setup_session_cache(
+            "session-placeholder",
+            &["brandservicesessionholder", "12345@qy_g"],
+        )
+        .await;
+        let names = empty_names();
+
+        for uname in ["brandservicesessionholder", "12345@qy_g"] {
+            let res = q_history(
+                &db, &names, uname, 20, 0, None, None, None, None, None, false, false,
+            )
+            .await
+            .expect("known session placeholder should succeed");
+            assert_eq!(res["username"], uname);
+            assert_eq!(res["count"], 0);
+            assert!(res["messages"].as_array().unwrap().is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn q_history_errors_for_unknown_contact_not_in_sessions() {
+        let (db, root) = setup_session_cache("unknown-contact", &["brandservicesessionholder"]).await;
+        let names = empty_names();
+
+        let err = q_history(
+            &db,
+            &names,
+            "nonexistent_typo",
+            20,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect_err("unknown contact should still fail");
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(err.to_string().contains("找不到联系人"));
     }
 }
 
