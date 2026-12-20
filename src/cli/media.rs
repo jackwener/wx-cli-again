@@ -136,13 +136,21 @@ pub fn cmd_sns_media_extract(
     if tid.is_none() && url.is_none() {
         bail!("请提供 --tid 或 --url");
     }
+    let output_path = PathBuf::from(&output);
+    let resolved_output = if output_path.is_absolute() {
+        output
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(output_path).to_string_lossy().into_owned()
+    } else {
+        output
+    };
     let req = crate::ipc::Request::SnsMediaExtract {
         tid,
         index,
         url,
         key,
         is_video,
-        output,
+        output: resolved_output,
         overwrite,
     };
     let resp = super::transport::send(req)?;
