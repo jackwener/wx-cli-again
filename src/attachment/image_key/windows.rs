@@ -1,9 +1,9 @@
 //! Windows V2 image AES key 提取。
 //!
-//! 扫 `Weixin.exe` 进程内存，匹配模式 `[A-Za-z0-9]{32}` / `[A-Za-z0-9]{16}`，
+//! 扫所有 `Weixin.exe` / `WeChat.exe` 进程内存，匹配模式 `[A-Za-z0-9]{32}` / `[A-Za-z0-9]{16}`，
 //! 然后用 V2 模板 AES block 反验，控制 false positive。
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -14,9 +14,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Memory::{
-    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOCACHE, PAGE_NOACCESS, PAGE_READWRITE,
-    PAGE_WRITECOMBINE, PAGE_WRITECOPY,
+    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
 
@@ -29,7 +29,7 @@ use super::{
 };
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
-const MAX_REGION_SIZE: usize = 50 * 1024 * 1024;
+const MAX_REGION_SIZE: usize = 256 * 1024 * 1024;
 
 pub struct WindowsImageKeyProvider {
     configured_db_dir: Result<PathBuf, String>,
@@ -76,42 +76,77 @@ fn derive_key_for_paths(attach_dir: &std::path::Path) -> Result<ImageKeyMaterial
         .map(|(key, _, _)| key)
         .unwrap_or(0x88);
 
-    let pid = find_wechat_pid().context("找不到 Weixin.exe 进程，请确认微信正在运行")?;
-    let process = unsafe {
-        OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid)
-            .context("OpenProcess 失败，请以管理员权限运行")?
-    };
-
-    let aes_key = scan_memory_for_key(process, &templates);
-    unsafe {
-        let _ = CloseHandle(process);
+    let pids = find_wechat_pids();
+    if pids.is_empty() {
+        bail!("找不到 Weixin.exe 进程，请确认微信正在运行");
     }
 
-    Ok(ImageKeyMaterial {
-        aes_key: aes_key?,
-        xor_key,
-    })
+    let mut seen = HashSet::<[u8; 16]>::new();
+    let mut opened_any = false;
+    let mut last_open_err: Option<String> = None;
+
+    // 第一轮优先扫描可写提交页（最快且最可能包含运行时 AES key），
+    // 第二轮回退到包含只读/可执行页在内的所有可读提交页。
+    for writable_only in [true, false] {
+        for &pid in &pids {
+            let process = match unsafe {
+                OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid)
+            } {
+                Ok(handle) => handle,
+                Err(err) => {
+                    last_open_err = Some(format!("PID {}: {}", pid, err));
+                    continue;
+                }
+            };
+            opened_any = true;
+
+            let scan_res = scan_memory_for_key(process, &templates, writable_only, &mut seen);
+            unsafe {
+                let _ = CloseHandle(process);
+            }
+
+            if let Some(aes_key) = scan_res? {
+                return Ok(ImageKeyMaterial { aes_key, xor_key });
+            }
+        }
+    }
+
+    if !opened_any {
+        bail!(
+            "OpenProcess 失败，请以管理员权限运行 ({})",
+            last_open_err.unwrap_or_default()
+        );
+    }
+
+    bail!(
+        "Windows 进程内存里没有找到可验证的 V2 AES key（已扫描 {} 个微信进程）",
+        pids.len()
+    )
 }
 
-fn find_wechat_pid() -> Option<u32> {
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()? };
+fn find_wechat_pids() -> Vec<u32> {
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
     let mut entry = PROCESSENTRY32 {
         dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
         ..Default::default()
     };
+    let mut pids = Vec::new();
+    let mut seen = HashSet::new();
 
     unsafe {
         if Process32First(snapshot, &mut entry).is_err() {
             let _ = CloseHandle(snapshot);
-            return None;
+            return pids;
         }
         loop {
             let name =
                 std::ffi::CStr::from_ptr(entry.szExeFile.as_ptr() as *const i8).to_string_lossy();
-            if name.eq_ignore_ascii_case("Weixin.exe") {
-                let pid = entry.th32ProcessID;
-                let _ = CloseHandle(snapshot);
-                return Some(pid);
+            if (name.eq_ignore_ascii_case("Weixin.exe") || name.eq_ignore_ascii_case("WeChat.exe"))
+                && seen.insert(entry.th32ProcessID)
+            {
+                pids.push(entry.th32ProcessID);
             }
             if Process32Next(snapshot, &mut entry).is_err() {
                 break;
@@ -119,11 +154,15 @@ fn find_wechat_pid() -> Option<u32> {
         }
         let _ = CloseHandle(snapshot);
     }
-    None
+    pids
 }
 
-fn scan_memory_for_key(process: HANDLE, templates: &[[u8; 16]]) -> Result<[u8; 16]> {
-    let mut seen = HashSet::<[u8; 16]>::new();
+fn scan_memory_for_key(
+    process: HANDLE,
+    templates: &[[u8; 16]],
+    writable_only: bool,
+    seen: &mut HashSet<[u8; 16]>,
+) -> Result<Option<[u8; 16]>> {
     let mut address = 0usize;
 
     loop {
@@ -142,9 +181,12 @@ fn scan_memory_for_key(process: HANDLE, templates: &[[u8; 16]]) -> Result<[u8; 1
 
         let base = mbi.BaseAddress as usize;
         let size = mbi.RegionSize;
-        if mbi.State == MEM_COMMIT && is_candidate_page(mbi.Protect.0) && size <= MAX_REGION_SIZE {
-            if let Some(aes_key) = scan_region(process, base, size, templates, &mut seen)? {
-                return Ok(aes_key);
+        if mbi.State == MEM_COMMIT
+            && is_candidate_page(mbi.Protect.0, writable_only)
+            && size <= MAX_REGION_SIZE
+        {
+            if let Some(aes_key) = scan_region(process, base, size, templates, seen)? {
+                return Ok(Some(aes_key));
             }
         }
 
@@ -154,7 +196,7 @@ fn scan_memory_for_key(process: HANDLE, templates: &[[u8; 16]]) -> Result<[u8; 1
         }
     }
 
-    bail!("Windows 进程内存里没有找到可验证的 V2 AES key")
+    Ok(None)
 }
 
 fn scan_region(
@@ -223,16 +265,20 @@ fn scan_candidate_buffer(
     None
 }
 
-fn is_candidate_page(protect: u32) -> bool {
+fn is_candidate_page(protect: u32, writable_only: bool) -> bool {
     if protect == PAGE_NOACCESS.0 || (protect & PAGE_GUARD.0) != 0 {
         return false;
     }
     let base = protect & !(PAGE_GUARD.0 | PAGE_NOCACHE.0 | PAGE_WRITECOMBINE.0);
-    matches!(
-        base,
-        value if value == PAGE_READWRITE.0
-            || value == PAGE_WRITECOPY.0
-            || value == PAGE_EXECUTE_READWRITE.0
-            || value == PAGE_EXECUTE_WRITECOPY.0
-    )
+    if base == PAGE_READWRITE.0
+        || base == PAGE_WRITECOPY.0
+        || base == PAGE_EXECUTE_READWRITE.0
+        || base == PAGE_EXECUTE_WRITECOPY.0
+    {
+        return true;
+    }
+    if !writable_only && (base == PAGE_READONLY.0 || base == PAGE_EXECUTE_READ.0) {
+        return true;
+    }
+    false
 }
