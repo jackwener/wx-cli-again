@@ -145,26 +145,27 @@ fn find_via_kvcomm_windows(
     requested_wxid: &str,
     templates: &[[u8; 16]],
 ) -> Option<ImageKeyMaterial> {
-    let mut codes = BTreeSet::<u32>::new();
-    for root in kvcomm_search_roots(db_dir) {
-        if root.is_dir() {
-            collect_kvcomm_codes_recursive(&root, 0, &mut codes);
-        }
-    }
-    if codes.is_empty() {
-        return None;
-    }
-
     let wxids = collect_wxid_candidates(db_dir, requested_wxid);
     if wxids.is_empty() {
         return None;
     }
 
-    for wxid in &wxids {
+    let mut checked_codes = BTreeSet::<u32>::new();
+    for root in kvcomm_search_roots(db_dir) {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut codes = BTreeSet::<u32>::new();
+        collect_kvcomm_codes_recursive(&root, 0, &mut codes);
         for &code in &codes {
-            let candidate = derive_image_key_material(code, wxid);
-            if verify_aes_key(&candidate.aes_key, templates) {
-                return Some(candidate);
+            if !checked_codes.insert(code) {
+                continue;
+            }
+            for wxid in &wxids {
+                let candidate = derive_image_key_material(code, wxid);
+                if verify_aes_key(&candidate.aes_key, templates) {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -173,27 +174,35 @@ fn find_via_kvcomm_windows(
 
 fn kvcomm_search_roots(db_dir: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let base = PathBuf::from(appdata).join("Tencent");
-        roots.push(base.join("xwechat"));
-        roots.push(base.join("WeChat"));
-    }
-    if let Some(config_dir) = dirs::config_dir() {
-        let base = config_dir.join("Tencent");
-        let p = base.join("xwechat");
+    let mut push_unique = |p: PathBuf| {
         if !roots.contains(&p) {
             roots.push(p);
         }
+    };
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let base = PathBuf::from(appdata).join("Tencent");
+        push_unique(base.join("xwechat"));
+        push_unique(base.join("WeChat"));
+    }
+    if let Some(config_dir) = dirs::config_dir() {
+        push_unique(config_dir.join("Tencent").join("xwechat"));
     }
     if let Some(acct_dir) = db_dir.parent() {
-        roots.push(acct_dir.to_path_buf());
         if let Some(files_root) = acct_dir.parent() {
             if let Some(parent) = files_root.parent() {
-                roots.push(parent.join("app_data").join("net").join("kvcomm"));
+                push_unique(parent.join("app_data").join("net").join("kvcomm"));
             }
         }
+        push_unique(acct_dir.to_path_buf());
     }
     roots
+}
+
+fn is_skipped_kvcomm_dir(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "msg" | "db_storage" | "cache" | "temp" | "file" | "video" | "image" | "voice"
+    )
 }
 
 fn collect_kvcomm_codes_recursive(dir: &Path, depth: usize, codes: &mut BTreeSet<u32>) {
@@ -204,14 +213,22 @@ fn collect_kvcomm_codes_recursive(dir: &Path, depth: usize, codes: &mut BTreeSet
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_kvcomm_codes_recursive(&path, depth + 1, codes);
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
             continue;
         }
+        let path = entry.path();
         let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
             continue;
         };
+        if file_type.is_dir() {
+            if !is_skipped_kvcomm_dir(name) {
+                collect_kvcomm_codes_recursive(&path, depth + 1, codes);
+            }
+            continue;
+        }
         if !name.ends_with(".statistic") {
             continue;
         }
@@ -323,10 +340,13 @@ fn scan_memory_for_key(
             }
         }
 
-        address = base.saturating_add(size);
-        if address == 0 {
+        if size == 0 {
             break;
         }
+        let Some(next) = base.checked_add(size) else {
+            break;
+        };
+        address = next;
     }
 
     Ok(None)
