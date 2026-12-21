@@ -58,8 +58,64 @@ pub enum Request {
     Contacts {
         #[serde(skip_serializing_if = "Option::is_none")]
         query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
         #[serde(default = "default_limit_50")]
         limit: usize,
+    },
+    /// 联系人标签列表
+    Labels,
+    /// 共同群聊与引荐人图谱
+    CommonGroups {
+        #[serde(default)]
+        chats: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intro_for: Option<String>,
+    },
+    /// 群公告列表
+    Announcements {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<String>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 查看某条消息的前后上下文
+    Context {
+        chat: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<i64>,
+        #[serde(default = "default_context_10")]
+        before: usize,
+        #[serde(default = "default_context_10")]
+        after: usize,
+    },
+    /// 撤回消息审计
+    Revoked {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 批量拉取多会话消息（供群聊情报/关系分析/知识库等一次性读取）
+    BatchHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chats: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat_types: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default = "default_limit_50")]
+        max_chats: usize,
+        #[serde(default = "default_limit_200")]
+        per_chat_limit: usize,
     },
     Unread {
         #[serde(default = "default_limit_20")]
@@ -269,6 +325,9 @@ fn default_limit_50() -> usize {
 }
 fn default_limit_200() -> usize {
     200
+}
+fn default_context_10() -> usize {
+    10
 }
 fn is_false(v: &bool) -> bool {
     !*v

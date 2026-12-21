@@ -20,6 +20,9 @@ pub const SALT_SZ: usize = 16;
 pub const RESERVE_SZ: usize = 80; // IV(16) + HMAC(64)
 pub const IV_SZ: usize = 16;
 pub const HMAC_SZ: usize = 64;
+/// SQLite 1 GiB pending byte / lock-byte page (`0x4000_0000 / 4096 + 1 = 262145`).
+/// SQLCipher never encrypts this page and leaves it zero-filled on disk.
+pub const LOCK_BYTE_PAGE: usize = (0x4000_0000usize / PAGE_SZ) + 1;
 
 /// SQLite 文件头魔数（16字节）
 pub const SQLITE_HDR: &[u8] = b"SQLite format 3\x00";
@@ -151,16 +154,55 @@ pub fn full_decrypt(db_path: &Path, out_path: &Path, enc_key: &[u8; 32]) -> Resu
     let mut output = std::fs::File::create(out_path)?;
     let total_pages = (file_size + PAGE_SZ - 1) / PAGE_SZ;
     let mut page_buf = vec![0u8; PAGE_SZ];
+    let zero_page = [0u8; PAGE_SZ];
+    let mut logical_db_pages: Option<usize> = None;
 
     for pgno in 1..=total_pages {
         let page_start = (pgno - 1) * PAGE_SZ;
         let bytes_remaining = file_size.saturating_sub(page_start);
         read_page(&mut input, &mut page_buf, bytes_remaining)?;
+
+        if pgno == 1 {
+            let dec = decrypt_page(enc_key, &page_buf, 1)?;
+            logical_db_pages = parse_logical_page_count(&dec);
+            output.write_all(&dec)?;
+            continue;
+        }
+
+        // Skip trailing zero-filled preallocated pages beyond the SQLite header's valid page count.
+        if let Some(max_pages) = logical_db_pages {
+            if pgno > max_pages && page_buf.iter().all(|&b| b == 0) {
+                continue;
+            }
+        }
+
+        // Preserve SQLite's unencrypted 1 GiB lock-byte page (all zeros) without decrypting it.
+        if pgno == LOCK_BYTE_PAGE && page_buf.iter().all(|&b| b == 0) {
+            output.write_all(&zero_page)?;
+            continue;
+        }
+
         let dec = decrypt_page(enc_key, &page_buf, pgno as u32)?;
         output.write_all(&dec)?;
     }
 
     Ok(())
+}
+
+/// Read the logical database page count from a decrypted SQLite page 1 header
+/// when `file_change_counter` (`[24..28]`) matches `version_valid_for` (`[92..96]`).
+pub(crate) fn parse_logical_page_count(page1: &[u8]) -> Option<usize> {
+    if page1.len() < 96 || &page1[..16] != SQLITE_HDR {
+        return None;
+    }
+    let change_counter = u32::from_be_bytes(page1[24..28].try_into().ok()?);
+    let version_valid_for = u32::from_be_bytes(page1[92..96].try_into().ok()?);
+    let db_size = u32::from_be_bytes(page1[28..32].try_into().ok()?);
+    if db_size > 0 && change_counter == version_valid_for {
+        Some(db_size as usize)
+    } else {
+        None
+    }
 }
 
 fn read_page(
@@ -249,5 +291,20 @@ mod tests {
 
         let err = read_page(&mut reader, &mut page_buf, 16).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn parse_logical_page_count_respects_change_counter_match() {
+        let mut page = vec![0u8; PAGE_SZ];
+        page[..16].copy_from_slice(super::SQLITE_HDR);
+        page[24..28].copy_from_slice(&42u32.to_be_bytes());
+        page[28..32].copy_from_slice(&128u32.to_be_bytes());
+        page[92..96].copy_from_slice(&42u32.to_be_bytes());
+        assert_eq!(super::parse_logical_page_count(&page), Some(128));
+
+        // Stale header counter -> ignore db_size
+        page[92..96].copy_from_slice(&41u32.to_be_bytes());
+        assert_eq!(super::parse_logical_page_count(&page), None);
+        assert_eq!(super::LOCK_BYTE_PAGE, 262_145);
     }
 }

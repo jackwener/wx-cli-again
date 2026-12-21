@@ -6,8 +6,14 @@ use std::path::PathBuf;
 use crate::config;
 use crate::crypto::sqlcipher;
 
-/// 从 message/media_*.db 的 VoiceInfo 表按 svr_id 导出 voice_data。
-pub fn cmd_voice_export(svr_id: i64, chat: Option<String>, output: String) -> Result<()> {
+/// 从 message/media_*.db 的 VoiceInfo 表按 svr_id 导出 voice_data（支持剥离 0x02 头与可选转 WAV）。
+pub fn cmd_voice_export(
+    svr_id: i64,
+    chat: Option<String>,
+    output: String,
+    strip_header: bool,
+    decode_wav: bool,
+) -> Result<()> {
     let cfg = config::load_config().context("请先 wx init")?;
     let keys: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cfg.keys_file).context("读取密钥失败")?)?;
@@ -98,10 +104,25 @@ pub fn cmd_voice_export(svr_id: i64, chat: Option<String>, output: String) -> Re
             if data.is_empty() {
                 continue;
             }
-            std::fs::write(&out, &data)?;
+            if decode_wav {
+                let method = crate::media::decode_silk_to_wav(&data, &out)?;
+                println!(
+                    "已解码语音 WAV ({}) → {} (from {})",
+                    method,
+                    out.display(),
+                    path.display()
+                );
+                return Ok(());
+            }
+            let payload: &[u8] = if strip_header {
+                crate::media::strip_wechat_silk_prefix(&data)
+            } else {
+                &data
+            };
+            std::fs::write(&out, payload)?;
             println!(
                 "已导出 {} 字节 → {} (from {})",
-                data.len(),
+                payload.len(),
                 out.display(),
                 path.display()
             );

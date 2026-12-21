@@ -4,6 +4,7 @@ use super::transport;
 use crate::ipc::Request;
 use anyhow::Result;
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_search(
     keyword: String,
     chats: Vec<String>,
@@ -11,6 +12,7 @@ pub fn cmd_search(
     since: Option<String>,
     until: Option<String>,
     msg_type: Option<String>,
+    fast: bool,
     opts: OutputOpts,
 ) -> Result<()> {
     let since_ts = since.as_deref().map(parse_time).transpose()?;
@@ -20,6 +22,20 @@ pub fn cmd_search(
         None => None,
     };
     let chats_opt = if chats.is_empty() { None } else { Some(chats) };
+
+    if fast {
+        let res = crate::index::search(
+            &keyword,
+            chats_opt.as_deref(),
+            since_ts,
+            until_ts,
+            type_val,
+            limit,
+        )?;
+        let val = serde_json::to_value(res)?;
+        return print_response(&val, &opts);
+    }
+
     let (with_meta, debug_source) = opts.request_flags();
 
     let req = Request::Search {

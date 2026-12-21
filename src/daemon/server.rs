@@ -215,8 +215,83 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 Err(e) => Response::err(e.to_string()),
             }
         }
-        Contacts { query, limit } => {
-            match query::q_contacts(&names_arc, query.as_deref(), limit).await {
+        Contacts {
+            query,
+            label,
+            limit,
+        } => match super::query_ext::q_contacts_filtered(
+            db,
+            &names_arc,
+            query.as_deref(),
+            label.as_deref(),
+            limit,
+        )
+        .await
+        {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
+        Labels => match super::query_ext::q_labels(db, &names_arc).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
+        CommonGroups { chats, intro_for } => {
+            match super::query_ext::q_common_groups(db, &names_arc, chats, intro_for).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Announcements { chat, limit } => {
+            match super::query_ext::q_announcements(db, &names_arc, chat, limit).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Context {
+            chat,
+            local_id,
+            timestamp,
+            before,
+            after,
+        } => {
+            match super::query_ext::q_context(
+                db, &names_arc, &chat, local_id, timestamp, before, after,
+            )
+            .await
+            {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Revoked {
+            chat,
+            since,
+            until,
+            limit,
+        } => match super::query_ext::q_revoked(db, &names_arc, chat, since, until, limit).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
+        BatchHistory {
+            chats,
+            chat_types,
+            since,
+            until,
+            max_chats,
+            per_chat_limit,
+        } => {
+            match super::query_ext::q_batch_history(
+                db,
+                &names_arc,
+                chats,
+                chat_types,
+                since,
+                until,
+                max_chats,
+                per_chat_limit,
+            )
+            .await
+            {
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e.to_string()),
             }

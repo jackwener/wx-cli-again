@@ -27,17 +27,20 @@ pub struct ResolvedAttachment {
     pub id: AttachmentId,
     /// 从 `packed_info` 提取出的资源 MD5（小写 hex）
     pub md5: String,
-    /// 命中的本地 .dat 路径（按 full > _h > _t 优先级选一个）
+    /// 命中的本地路径（图片为 .dat，视频/文件为原生媒体路径）
     pub dat_path: PathBuf,
     /// 文件 size（字节）
     pub size: u64,
+    /// 可选原始文件名（文件/视频类附件）
+    pub filename: Option<String>,
 }
 
 /// 仅 schema lookup（不去找本地 .dat）。
-/// 用于 `wx attachments` 列表时填 `md5` 字段——文件可能根本不在本地。
+/// 用于 `wx attachments` 列表时填 `md5` / `filename` 字段——文件可能根本不在本地。
 #[derive(Debug, Clone)]
 pub struct AttachmentMetadata {
     pub md5: String,
+    pub filename: Option<String>,
 }
 
 /// 用 `(chat, local_id)` 查 message_resource.db 拿 file md5。
@@ -103,7 +106,286 @@ pub fn lookup_md5_blocking(
     let Some(blob) = packed else {
         return Ok(None);
     };
-    Ok(extract_md5_from_packed_info(&blob).map(|md5| AttachmentMetadata { md5 }))
+    let md5 = extract_md5_from_packed_info(&blob);
+    let mut filename = extract_filename_from_packed_info(&blob);
+
+    // 3) 可选查 MessageResourceDetail 获取更完整的文件名（文件/视频附件常见）
+    if filename.is_none() {
+        if let Ok(detail_blob) = conn.query_row(
+            "SELECT d.packed_info
+             FROM MessageResourceDetail d
+             JOIN MessageResourceInfo i ON i.resource_id = d.resource_id
+             WHERE i.chat_id = ?1 AND i.message_local_id = ?2
+             ORDER BY i.message_create_time DESC LIMIT 1",
+            rusqlite::params![chat_id, local_id],
+            |row| row.get::<_, Vec<u8>>(0),
+        ) {
+            filename = extract_filename_from_packed_info(&detail_blob);
+        }
+    }
+
+    match (md5, filename) {
+        (Some(m), f) => Ok(Some(AttachmentMetadata { md5: m, filename: f })),
+        (None, Some(f)) => Ok(Some(AttachmentMetadata {
+            md5: String::new(),
+            filename: Some(f),
+        })),
+        (None, None) => Ok(None),
+    }
+}
+
+/// 从 `MessageResourceDetail.packed_info` / `MessageResourceInfo.packed_info` protobuf 提取文件名。
+/// 典型结构：`{1: {1: filename, 2: display_name}}` 或顶层可读文件名字符串（含扩展名 `.xxx`）。
+pub fn extract_filename_from_packed_info(blob: &[u8]) -> Option<String> {
+    fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        while pos < buf.len() && shift < 64 {
+            let b = buf[pos];
+            pos += 1;
+            val |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 {
+                return Some((val, pos));
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    fn scan_msg(buf: &[u8], depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        let mut pos = 0usize;
+        let mut fallback = None;
+        while pos < buf.len() {
+            let Some((tag, next)) = read_varint(buf, pos) else {
+                break;
+            };
+            pos = next;
+            let fnum = tag >> 3;
+            let wt = tag & 7;
+            match wt {
+                0 => {
+                    let Some((_, n)) = read_varint(buf, pos) else {
+                        break;
+                    };
+                    pos = n;
+                }
+                1 => pos = pos.saturating_add(8),
+                5 => pos = pos.saturating_add(4),
+                2 => {
+                    let Some((len, n)) = read_varint(buf, pos) else {
+                        break;
+                    };
+                    let len = len as usize;
+                    if n.saturating_add(len) > buf.len() {
+                        break;
+                    }
+                    let slice = &buf[n..n + len];
+                    pos = n + len;
+                    if let Ok(s) = std::str::from_utf8(slice) {
+                        let t = s.trim();
+                        if looks_like_filename(t) {
+                            if fnum == 1 {
+                                return Some(t.to_string());
+                            }
+                            if fallback.is_none() {
+                                fallback = Some(t.to_string());
+                            }
+                        }
+                    }
+                    if let Some(nested) = scan_msg(slice, depth + 1) {
+                        return Some(nested);
+                    }
+                }
+                _ => break,
+            }
+        }
+        fallback
+    }
+
+    scan_msg(blob, 0)
+}
+
+fn looks_like_filename(s: &str) -> bool {
+    if s.len() < 3 || s.len() > 260 {
+        return false;
+    }
+    if s.chars().any(|c| c.is_control() || c == '/' || c == '\\') {
+        return false;
+    }
+    // Reject pure 32-char hex MD5
+    if s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    if let Some((stem, ext)) = s.rsplit_once('.') {
+        !stem.is_empty() && !ext.is_empty() && ext.len() <= 12 && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    } else {
+        false
+    }
+}
+
+/// 在 `hardlink.db` 中按 MD5 查回实际落盘路径（兼容 WeChat 4.x `image_hardlink_info_v4` / `file_hardlink_info_v4` / `video_hardlink_info_v4`）。
+pub fn lookup_hardlink_path(
+    hardlink_db_path: &Path,
+    wxchat_base: &Path,
+    kind: super::AttachmentKind,
+    md5: &str,
+) -> Option<PathBuf> {
+    if md5.is_empty() || !hardlink_db_path.exists() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        hardlink_db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+
+    let (table, subroot, has_dir2) = match kind {
+        super::AttachmentKind::Image => ("image_hardlink_info_v4", "msg/attach", true),
+        super::AttachmentKind::File => ("file_hardlink_info_v4", "msg/file", false),
+        super::AttachmentKind::Video => ("video_hardlink_info_v4", "msg/video", false),
+        super::AttachmentKind::Voice => return None,
+    };
+
+    let sql = format!(
+        "SELECT d1.username, COALESCE(d2.username, ''), h.file_name
+         FROM {table} h
+         LEFT JOIN dir2id d1 ON d1.rowid = h.dir1
+         LEFT JOIN dir2id d2 ON d2.rowid = h.dir2
+         WHERE LOWER(h.md5) = LOWER(?1)
+         ORDER BY h.rowid DESC LIMIT 1"
+    );
+    let (dir1, dir2, fname): (String, String, String) = conn
+        .query_row(&sql, [md5], |r| {
+            Ok((
+                r.get::<_, String>(0).unwrap_or_default(),
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, String>(2).unwrap_or_default(),
+            ))
+        })
+        .ok()?;
+    if fname.is_empty() {
+        return None;
+    }
+
+    let base = wxchat_base.join(subroot.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let candidate = if has_dir2 {
+        if !dir1.is_empty() && !dir2.is_empty() {
+            let p1 = base.join(&dir1).join(&dir2).join("Img").join(&fname);
+            if p1.is_file() {
+                return Some(p1);
+            }
+            base.join(&dir1).join(&dir2).join(&fname)
+        } else {
+            base.join(&dir1).join(&fname)
+        }
+    } else if !dir1.is_empty() {
+        base.join(&dir1).join(&fname)
+    } else {
+        base.join(&fname)
+    };
+
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// 在 `<wxchat_base>/msg/video/<YYYY-MM>/` 或 `<wxchat_base>/msg/attach/<chat_md5>/<YYYY-MM>/Video/` 找视频文件。
+pub fn find_video_file(
+    wxchat_base: &Path,
+    chat: &str,
+    file_md5: &str,
+    filename: Option<&str>,
+    create_time: i64,
+) -> Option<PathBuf> {
+    let months = three_month_candidates(create_time);
+    let video_root = wxchat_base.join("msg").join("video");
+    let chat_dir = attach_root_for(wxchat_base).join(format!("{:x}", md5::compute(chat.as_bytes())));
+
+    let mut names = Vec::new();
+    if let Some(f) = filename {
+        names.push(f.to_string());
+    }
+    if !file_md5.is_empty() {
+        names.push(format!("{}.mp4", file_md5));
+        names.push(format!("{}_raw.mp4", file_md5));
+        names.push(format!("{}.mov", file_md5));
+    }
+
+    // 1. msg/video/<YYYY-MM>/<name>
+    for ym in &months {
+        let dir = video_root.join(ym);
+        for n in &names {
+            let p = dir.join(n);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&video_root) {
+        for e in entries.flatten() {
+            let d = e.path();
+            if d.is_dir() {
+                for n in &names {
+                    let p = d.join(n);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    // 2. msg/attach/<chat_md5>/<YYYY-MM>/Video/<name>
+    for ym in &months {
+        let dir = chat_dir.join(ym).join("Video");
+        for n in &names {
+            let p = dir.join(n);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// 在 `<wxchat_base>/msg/file/<YYYY-MM>/` 或 `<wxchat_base>/msg/attach/<chat_md5>/<YYYY-MM>/File/` 找文档文件。
+pub fn find_doc_file(
+    wxchat_base: &Path,
+    chat: &str,
+    filename: Option<&str>,
+    create_time: i64,
+) -> Option<PathBuf> {
+    let fname = filename?;
+    let months = three_month_candidates(create_time);
+    let file_root = wxchat_base.join("msg").join("file");
+    let chat_dir = attach_root_for(wxchat_base).join(format!("{:x}", md5::compute(chat.as_bytes())));
+
+    for ym in &months {
+        let p = file_root.join(ym).join(fname);
+        if p.is_file() {
+            return Some(p);
+        }
+        let p2 = chat_dir.join(ym).join("File").join(fname);
+        if p2.is_file() {
+            return Some(p2);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&file_root) {
+        for e in entries.flatten() {
+            let d = e.path();
+            if d.is_dir() {
+                let p = d.join(fname);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// 从 `MessageResourceInfo.packed_info` (protobuf) 提取 32 字节 ASCII hex md5。
@@ -245,6 +527,22 @@ pub fn resolve_blocking(
     resource_db_path: &Path,
     attach_root: &Path,
 ) -> Result<ResolvedAttachment> {
+    let wxchat_base = attach_root
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(attach_root);
+    resolve_with_hardlink_blocking(id, resource_db_path, None, wxchat_base, None)
+}
+
+/// 完整解析（支持 image / video / file，兼容 message_resource.db + hardlink.db + 显式文件名 fallback）。
+pub fn resolve_with_hardlink_blocking(
+    id: &AttachmentId,
+    resource_db_path: &Path,
+    hardlink_db_path: Option<&Path>,
+    wxchat_base: &Path,
+    hint_filename: Option<&str>,
+) -> Result<ResolvedAttachment> {
+    let attach_root = attach_root_for(wxchat_base);
     let lo32_type: i64 = match id.kind {
         super::AttachmentKind::Image => 3,
         super::AttachmentKind::Voice => 34,
@@ -258,29 +556,83 @@ pub fn resolve_blocking(
         id.local_id,
         id.create_time,
         lo32_type,
-    )?
+    )?;
+
+    let md5 = meta.as_ref().map(|m| m.md5.clone()).unwrap_or_default();
+    let filename = meta
+        .as_ref()
+        .and_then(|m| m.filename.clone())
+        .or_else(|| hint_filename.map(|s| s.to_string()));
+
+    let hardlink_hit = hardlink_db_path
+        .and_then(|hl| lookup_hardlink_path(hl, wxchat_base, id.kind, &md5));
+
+    let found_path = match id.kind {
+        super::AttachmentKind::Image => {
+            if md5.is_empty() && hardlink_hit.is_none() {
+                return Err(anyhow!(
+                    "message_resource.db 中找不到 chat={} local_id={} type=3 的图片资源行",
+                    id.chat,
+                    id.local_id
+                ));
+            }
+            find_dat_file(&attach_root, &id.chat, &md5, id.create_time)
+                .or(hardlink_hit)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "找不到本地图片 .dat（md5={} chat={} create_time={}）— 微信可能尚未下载或已清理",
+                        md5,
+                        id.chat,
+                        id.create_time
+                    )
+                })?
+        }
+        super::AttachmentKind::Video => find_video_file(
+            wxchat_base,
+            &id.chat,
+            &md5,
+            filename.as_deref(),
+            id.create_time,
+        )
+        .or(hardlink_hit)
         .ok_or_else(|| {
             anyhow!(
-                "message_resource.db 中找不到 chat={} local_id={} type={} 的资源行（可能是非附件消息或资源库未同步）",
-                id.chat,
-                id.local_id,
-                lo32_type
+                "找不到本地视频文件（md5={} filename={:?} chat={}）— 微信可能尚未下载该视频",
+                md5,
+                filename,
+                id.chat
             )
-        })?;
-
-    let dat_path = find_dat_file(attach_root, &id.chat, &meta.md5, id.create_time).ok_or_else(
-        || {
+        })?,
+        super::AttachmentKind::File => find_doc_file(
+            wxchat_base,
+            &id.chat,
+            filename.as_deref(),
+            id.create_time,
+        )
+        .or(hardlink_hit)
+        .ok_or_else(|| {
             anyhow!(
-                "找不到本地 .dat（md5={} chat={} create_time={}）— 微信可能尚未下载该附件，或附件已被清理",
-                meta.md5,
-                id.chat,
-                id.create_time
+                "找不到本地文档文件（filename={:?} md5={} chat={}）— 微信可能尚未下载该文件",
+                filename,
+                md5,
+                id.chat
             )
-        },
-    )?;
-    let size = std::fs::metadata(&dat_path).map(|m| m.len()).unwrap_or(0);
+        })?,
+        super::AttachmentKind::Voice => {
+            return Err(anyhow!(
+                "语音附件存储在 message/media_*.db 中，请走语音导出路径"
+            ));
+        }
+    };
 
-    Ok(ResolvedAttachment { id: id.clone(), md5: meta.md5, dat_path, size })
+    let size = std::fs::metadata(&found_path).map(|m| m.len()).unwrap_or(0);
+    Ok(ResolvedAttachment {
+        id: id.clone(),
+        md5,
+        dat_path: found_path,
+        size,
+        filename,
+    })
 }
 
 #[cfg(test)]
@@ -424,6 +776,43 @@ mod tests {
             pick_best_in_img_dir(&img, md5).unwrap().file_name().unwrap(),
             format!("{}.dat", md5).as_str()
         );
+    }
+
+    #[test]
+    fn extract_filename_and_hardlink_v4_lookup_work() {
+        // Nested protobuf {1: {1: "quarterly_report.pdf"}}
+        let name = b"quarterly_report.pdf";
+        let mut inner = vec![0x0A, name.len() as u8];
+        inner.extend_from_slice(name);
+        let mut blob = vec![0x0A, inner.len() as u8];
+        blob.extend_from_slice(&inner);
+        assert_eq!(
+            extract_filename_from_packed_info(&blob),
+            Some("quarterly_report.pdf".to_string())
+        );
+
+        let root = tempdir_for_test();
+        let hl_db = root.join("hardlink.db");
+        let conn = Connection::open(&hl_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dir2id(username TEXT);
+             INSERT INTO dir2id(rowid, username) VALUES (1, '2026-12');
+             CREATE TABLE file_hardlink_info_v4(md5 TEXT, dir1 INTEGER, dir2 INTEGER, file_name TEXT);
+             INSERT INTO file_hardlink_info_v4 VALUES ('abcdef0123456789abcdef0123456789', 1, 0, 'spec.pdf');",
+        )
+        .unwrap();
+        let target = root.join("msg/file/2026-12/spec.pdf");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"%PDF-1.7").unwrap();
+
+        let found = lookup_hardlink_path(
+            &hl_db,
+            &root,
+            super::super::AttachmentKind::File,
+            "abcdef0123456789abcdef0123456789",
+        );
+        assert_eq!(found, Some(target));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn tempdir_for_test() -> PathBuf {

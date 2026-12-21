@@ -1,6 +1,6 @@
 ---
 name: wx-cli
-description: "wx-cli — 从本地微信数据库查询聊天记录、联系人、会话、收藏等。用户提到微信聊天记录、联系人、消息历史、群成员、收藏内容时，使用此 skill 安装并调用 wx-cli。"
+description: "wx-cli — 本地微信 4.x 只读 CLI & 原生 Rust MCP 服务：聊天记录、CJK FTS5 检索、群聊情报、联系人承诺/关系洞察、公众号归档、媒体/表情包/存储管理与 Obsidian 个人知识库。"
 ---
 
 # wx-cli
@@ -13,7 +13,13 @@ description: "wx-cli — 从本地微信数据库查询聊天记录、联系人�
 - 微信群成员
 - 微信群昵称 / 群名片
 - 微信收藏
-- wechat history / messages / contacts
+- 微信群聊日报 / 群聊情报 / 跨群链接雷达
+- 微信未兑现承诺 / 待回复 / 关系分析 / 互动报告
+- 微信公众号文章抓取 / 日报整理
+- 微信空间占用 / 存储清理 / 表情包导出
+- 微信个人知识库 / Obsidian 导出 / 专题追踪
+- 微信 MCP Server（`wx mcp`）
+- wechat history / messages / contacts / digest / mcp
 - wx-cli
 - 帮我看看微信里
 - 搜索微信消息
@@ -106,6 +112,20 @@ wx key list --json
 缺关键分片时**只**推荐：`sudo wx key extract --hook-seconds 90`（等待期间点开相关聊天）。不要循环 `init --force`。
 
 ---
+
+## 意图速查路由（优先使用确定性高阶命令或原生 MCP）
+
+- **接入 MCP 客户端**：直接启动 `wx mcp`（stdio，暴露 30 个 `wx_*` 只读工具 + 5 Resources + 4 Prompts）或 `wx mcp --config` 生成配置。
+- **相对时间语法**：所有 `--since` / `--until` 均支持 `24h` / `7d` / `2w` / `30d` / `今天` / `昨天` / `前天` / `上周` / `3天前` / `YYYY-MM-DD`。
+- **快速查消息**：先 `wx index build`，之后用 `wx search "<词>" --fast --json` 毫秒级检索，再 `wx context "<会话>" --local-id <id>` 拉上下文；实时流用 `wx watch --jsonl`。
+- **群聊情报 / 跨群链接**：用 `wx digest group --since 24h --json`（自动去噪、排除群内自动日报、45m 话题分线程、交付群提权）和 `wx links --since 7d --json`。
+- **待办承诺 / 待回复 / 关系洞察**：用 `wx digest contacts --since 30d --json`、`wx relations awaiting|bonds|reactivation|leads --json`、`wx style "<联系人>" --json`。
+- **转账/文件/小程序/定量报告**：用 `wx extras money|files|mini --json` 和 `wx report --since 30d --html report.html`。
+- **联系人标签 / 共同群 / 群公告 / 撤回**：用 `wx labels`、`wx contacts --label "<标签>"`、`wx common-groups "<A>" "<B>"`、`wx common-groups --intro "<人>"`、`wx announcements`、`wx revoked`。
+- **公众号整理**：用 `wx articles list|fetch|digest|search|import-html`（`fetch` 严格校验 `mp.weixin.qq.com` 域名白名单）。
+- **媒体 / 表情包 / 空间管理**：用 `wx attachments "<会话>" --kind all` + `wx extract`、`wx media voice-list|voice|decrypt|sns`、`wx emoji list|export`、`wx storage summary|files|snapshot|diff|clean-plan|clean-apply|clean-restore|clean-verify|clean-gc`。
+- **个人知识库与交互简报**：用 `wx export -f html|obsidian|csv|jsonl --with-media --incremental`、`wx export-batch`、`wx kb init|sync|lint|report`、`wx kb topic create|scan|show|dismiss`。
+- **离线补密钥**：新分片共享旧 key 时可先尝试 `wx key reuse-local`（无需 sudo），未命中再执行 `sudo wx key extract --hook-seconds 90`。
 
 ## 命令速查
 

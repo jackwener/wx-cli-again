@@ -8,7 +8,7 @@
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#安装)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org)
 
-会话 · 聊天记录 · 搜索 · 联系人 · 群成员 · 群昵称 · 收藏 · 统计 · 导出
+会话 · 聊天记录 · CJK 全文索引 · 原生 MCP · 群聊情报 · 关系/承诺 · 公众号归档 · 媒体与空间管理 · 个人知识库
 
 </div>
 
@@ -36,9 +36,12 @@ npx skills add botiverse/wx-cli -g
 
 ## 特性
 
-- **零依赖安装** — 单一 Rust 二进制，一行命令装完
-- **毫秒级响应** — 后台 daemon 持久缓存解密数据库，mtime 不变则复用
-- **AI 友好** — `history` / `search` / `sessions` / `new-messages` / `stats` / `attachments` 默认返回 `{..., meta}` wrapper，agent 能直接消费 freshness / source 信息
+- **零依赖安装** — 单一 Rust 二进制，无 Node/Python 运行时，一行命令装完
+- **原生 Rust MCP Server** — `wx mcp` 支持 stdio 与安全回环 Streamable HTTP，内置 30 个只读工具、5 个 Resources、4 个 Prompts、工具 annotations、256 KiB 字节预算截断保游标与原生图片块
+- **毫秒级响应** — 后台 daemon 在线 SQLCipher + mtime/WAL 缓存，外加本地 CJK FTS5 索引（`wx index`）毫秒级检索全量聊天与文件
+- **群聊情报与关系洞察** — 纯确定性本地引擎：`wx digest group/contacts`（去噪、反递归防套娃、45m 分线程、30 天未兑现承诺追踪）、`wx links`（跨群链接雷达）、`wx relations`（待回复/冷热关系/沉默唤醒/商业线索）、`wx extras`（转账/文件/小程序）、`wx report`（7×24 热力图）、`wx style`（个人回复风格画像）
+- **公众号整理与个人知识库** — `wx articles`（多图文展开、`__biz|mid|idx` 去重、浏览器历史/RSS 聚合、SSRF 加固正文抓取、主题日报）与 `wx kb`（双命名空间 Obsidian Vault、零 AI 体检、跨源 Topic 专题、CSP 加固单文件交互式 HTML 简报）
+- **媒体与空间管理** — 支持图片/视频/文件/语音全类型附件提取、表情包离线 AES-CBC 解密导出（`wx emoji`）、磁盘与 SQLite `dbstat` 盘点及可恢复安全隔离清理（`wx storage`）
 - **完全本地** — 数据不出本机，实时解密，无需全量预解密
 
 ---
@@ -212,6 +215,7 @@ wx doctor
 wx doctor                                 # 环境 / 密钥 / 分片检查
 wx doctor --fix --json                   # JSON + 修复建议
 wx key list                               # 已有密钥与缺失覆盖
+wx key reuse-local                        # 离线复用已有密钥校验补齐缺失分片（无需 sudo/微信）
 wx key extract --hook-seconds 90          # 建议：sudo wx key extract --hook-seconds 90
 wx key set message/message_1.db <64hex>   # 手动写入并校验
 ```
@@ -346,6 +350,138 @@ wx members "AI交流群"        # 群成员列表
 - `contact_display`：联系人备注或微信昵称
 - `group_nickname`：群昵称；本地没有记录时为空字符串
 - `is_owner`：是否群主
+
+### 原生 MCP Server（Claude Desktop / Cursor / Claude Code / Antigravity）
+
+```bash
+wx mcp                                                          # stdio 模式（默认，暴露 30 个 wx_* 只读工具 + Resources + Prompts）
+wx mcp --config                                                 # 打印可直接粘贴到 MCP 客户端的 JSON 配置
+wx mcp --http 127.0.0.1:8790 --token <至少24位随机密钥>          # 可选：本机回环 Streamable HTTP（强制 Bearer + DNS-rebinding 防护）
+wx mcp --tool-prefix wechat --tool-sep .                        # 可选：自定义工具名风格（默认 wx_* 下划线全客户端兼容）
+```
+
+MCP 特性：
+- 全部工具标注只读 `annotations`（`readOnlyHint: true`），错误严格返回 `isError: true` + 机器可读 `error_code`
+- 默认 256 KiB JSON 字节预算（`--max-bytes`），超限时裁剪正文并保留 `next_after_cursor` / `meta`
+- `wx_extract_attachment` 支持 `inline_image: true`，直接返回 MCP 原生图片块给视觉模型看图
+- 附带标准 MCP Registry 清单 [server.json](server.json)
+
+### 本地 CJK FTS5 索引与高效检索
+
+所有 `--since` / `--until` 均支持绝对日期、ISO-8601、相对时间（`24h` / `7d` / `2w` / `30m`）与中文自然表达（`今天` / `昨天` / `前天` / `上周` / `3天前`）。
+
+```bash
+wx index build                            # 增量构建本地 CJK FTS5 索引（支持 1-2 字中文子串与 C++/PM2.5 等符号）
+wx index status                           # 查看索引分片覆盖与过期状态
+wx search "火锅" --fast                   # 毫秒级查本地 FTS5 索引
+wx context "AI群" --local-id 12345        # 查看命中消息前后上下文窗口
+wx revoked --since 7d                     # 审计近期撤回消息
+wx watch --jsonl                          # 实时监听新消息并逐条输出 JSONL
+```
+
+### 群聊情报、联系人承诺、关系与定量报告
+
+全部为 100% 本地确定性 Rust 引擎（零外部 LLM 依赖、数据不出本机）：
+
+```bash
+# 群聊情报：去噪 / 反递归排除群日报 / 45m 话题分线程 / 交付群提权 / 跨群链接雷达 / 群价值矩阵
+wx digest group --since 24h --md group-brief.md --html group-brief.html
+wx digest group --since 3d --focus AI,Rust,发布 --json
+
+# 联系人 5 态跟进队列（待兑现 > 待回复 > 等待对方 > 留意 > 无需立即回复）与 30 天承诺追踪
+wx digest contacts --since 30d
+
+# 跨群规范链接雷达（去 utm/chksm/scene 参数归一 + 商单/助力信号分级）
+wx links --since 7d
+
+# 关系与机会洞察
+wx relations awaiting                     # 待回复私聊清单
+wx relations bonds                        # 1:1 升温 / 变冷 / 仅微信联系关系
+wx relations reactivation                 # 沉默唤醒雷达
+wx relations leads                        # 商业/合作线索雷达
+
+# 专项台账 / 互动定量报告 / 个人回复风格画像
+wx extras money --since 30d               # 转账与红包合并台账（按 transferid 去重）
+wx extras files --since 30d               # 跨会话共享文件汇总
+wx extras mini --since 30d                # 跨会话小程序卡片汇总
+wx report --since 30d --html report.html  # 7×24 热力图、连续活跃天数、深夜占比、回复耗时分桶、潜水群
+wx style                                  # 个人回复风格画像（可传具体联系人对比）
+```
+
+### 公众号内容整理（`wx articles`）
+
+在保留 `wx biz-articles` 兼容的同时，`wx articles` 提供完整的多源整理与归档链路：
+
+```bash
+wx articles list --since 3d --browser-history --rss feed.xml   # 聚合 biz_message.db + 内置浏览器历史 + RSS/Atom（按 __biz|mid|idx 去重）
+wx articles fetch "https://mp.weixin.qq.com/s?..." -o art.md   # SSRF 域名白名单抓取单篇正文转为干净 Markdown（含本地缓存）
+wx articles digest --since 24h -o ./biz-daily --fetch          # 按 6 大主题归类生成日报 README.md + 卡片 + 增量合并 .articles.json
+wx articles search "DeepSeek" --dir ./biz-daily                # 搜索本地公众号归档
+wx articles import-html ./saved.html -o ./imported             # 导入离线保存的公众号 HTML
+```
+
+### 个人知识库（`wx kb`）
+
+```bash
+wx kb init ~/wechat-vault                                      # 初始化双命名空间 Obsidian Vault（Wiki/Concepts vs Chat/Concepts）
+wx kb sync --vault ~/wechat-vault --since 7d                   # 零 AI 同步聊天卡片、公众号文献、收藏与每日笔记
+wx kb lint --vault ~/wechat-vault                              # 零 AI 体检：断链、孤岛、过期页、跨线同名冲突、空笔记
+wx kb report --since 7d -o wx-brief.html                       # 旗舰单文件交互式 HTML 简报（4 标签页 + ⌘K 搜索 + 严格 SHA-256 CSP）
+
+# 跨源专题追踪（Topic Spaces，永久忽略误报）
+wx kb topic create mcp --name "MCP 生态" --kw MCP,Agent,Rust
+wx kb topic scan mcp --since 30d
+wx kb topic show mcp --unread
+wx kb topic dismiss mcp <stable_key>
+```
+
+### 媒体、表情包与存储空间管理
+
+```bash
+# 全类型附件（image / video / file / voice / all）
+wx attachments "AI群" --kind all -n 100
+wx extract <attachment_id> -o ./out.mp4
+
+# 语音列表 / 剥离 0x02 头 / 解码 WAV / 批量解密 .dat 目录（含已删会话缓存）
+wx media voice-list --chat "张三"
+wx media voice <svr_id> -o voice.wav --decode-wav
+wx media decrypt /path/to/msg/attach/<hash> -o ./recovered-imgs
+
+# 表情包目录与离线 AES-128-CBC 导出
+wx emoji list --category favorite
+wx emoji export -o ./stickers
+
+# 存储空间审计、快照对比与可恢复安全隔离清理
+wx storage summary --top 20                                    # 分类统计 + 硬链接去重 + SQLite dbstat 按会话归因
+wx storage files --min-mb 20                                   # 大文件排行
+wx storage snapshot && wx storage diff                         # 快照与空间增量对比
+wx storage clean-plan --scope transient --min-age-days 30      # 只读预演（禁止 db_storage，自动跳过 24h 内文件与共享硬链接）
+wx storage clean-apply <plan_id> --yes                         # 同卷原子移入隔离区并生成 SHA-256 manifest v2
+wx storage clean-verify <batch_id>                             # 校验隔离区完整性
+wx storage clean-restore <batch_id>                            # 无损原路径恢复
+wx storage clean-gc <batch_id> --force                         # 确认后永久释放空间
+```
+
+### 联系人、标签、共同群与群公告
+
+```bash
+wx contacts --query "李" --label "同事"        # 按名字/签名或微信标签筛选联系人
+wx labels                                     # 列出全部微信联系人标签及成员
+wx members "AI交流群"                          # 群成员列表
+wx common-groups "张三" "李四"                 # 精确计算多名联系人的共同群聊交集
+wx common-groups --intro "张三"                # 查找可引荐目标联系人的共同群友排行
+wx announcements                              # 查看全群或单群最新群公告
+```
+
+### 导出（Markdown / Obsidian / HTML / JSONL / CSV）
+
+```bash
+wx export "张三" -f html -o chat.html                          # 零依赖单文件交互式 HTML（搜索/筛选/深浅色/CSP）
+wx export "张三" -f obsidian --with-media -o chat.md           # Obsidian YAML + callout + manifest v2 媒体资产
+wx export "AI群" -f csv -o chat.csv                            # Excel 友好 UTF-8 BOM + RFC 4180 + CRLF
+wx export "AI群" -f jsonl --incremental -o chat.jsonl          # 增量断点追加 JSONL
+wx export-batch --top 10 -f obsidian -o ./exports              # 批量导出最近 10 个会话（单会话失败不影响其余）
+```
 
 ### 收藏 & 统计
 
