@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="botiverse/wx-cli"
+REPO="jackwener/wx-cli-again"
 BIN_NAME="wx"
 INSTALL_DIR="/usr/local/bin"
 
@@ -58,4 +58,5 @@ echo "  sudo wx init                              # 首次初始化（微信须�
 echo "  sudo wx key extract --hook-seconds 90     # 缺分片密钥时补齐"
 echo "  wx doctor                                 # 环境 / 密钥健康检查"
 echo "  wx sessions                               # 查看最近会话"
+echo "  wx mcp                                    # 启动原生 MCP Server"
 echo "  wx --help"

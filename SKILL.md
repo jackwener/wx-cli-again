@@ -42,13 +42,32 @@ description: "wx-cli — 本地微信 4.x 只读 CLI & 原生 Rust MCP 服务：
 
 ## 安装
 
-源码仓库：[botiverse/wx-cli](https://github.com/botiverse/wx-cli)（当前 **private**）。
+源码与发布仓库：[jackwener/wx-cli-again](https://github.com/jackwener/wx-cli-again)（公开仓库）。
 
-### 推荐：源码构建（需仓库读权限 + SSH）
+### 推荐：一键安装脚本或预编译包
 
 ```bash
-git clone git@github.com:botiverse/wx-cli.git && cd wx-cli
-cargo build --release
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/jackwener/wx-cli-again/main/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/jackwener/wx-cli-again/main/install.ps1 | iex
+```
+
+也可直接从 [Releases](https://github.com/jackwener/wx-cli-again/releases) 或 `gh` 下载：
+
+```bash
+gh release download -R jackwener/wx-cli-again -p 'wx-macos-arm64' -O ~/.local/bin/wx
+chmod +x ~/.local/bin/wx
+```
+
+### 从源码构建（体验 `main` 最新提交）
+
+```bash
+git clone https://github.com/jackwener/wx-cli-again.git && cd wx-cli-again
+cargo build --release --locked
 mkdir -p ~/.local/bin && cp target/release/wx ~/.local/bin/wx
 wx --version
 ```
@@ -56,14 +75,10 @@ wx --version
 升级已有安装：
 
 ```bash
-cd /path/to/wx-cli && git pull && cargo build --release && cp target/release/wx ~/.local/bin/wx
+cd /path/to/wx-cli-again && git pull && cargo build --release --locked && cp target/release/wx ~/.local/bin/wx
 ```
 
-### 其他
-
-- 有 `gh` 权限时：`gh release download -R botiverse/wx-cli -p 'wx-macos-arm64' -O ~/.local/bin/wx`
-- **不要**依赖公开 npm `@jackwener/wx-cli`（registry 上可能是旧版本）
-- 匿名 curl `install.sh` 在 private 仓库下会 404
+> 注：公开 npm 上的 `@jackwener/wx-cli` 可能滞后于 `main`，优先用一键脚本、Release 或源码构建。
 
 ---
 
@@ -281,22 +296,21 @@ wx biz-articles --since 2026-05-10 --json | jq '.[].url'
 
 每条返回的字段：`account` / `account_username`（`gh_*`）/ `title` / `url`（`mp.weixin.qq.com` 链接）/ `digest` / `cover_url` / `time` + `timestamp`（文章发布时间）/ `recv_time_str` + `recv_time`（微信接收推送的时间）。多图文推送会展开为多行。
 
-### 附件提取（图片）
+### 附件提取（图片 / 视频 / 文件 / 语音）
 
-聊天里的图片本体在 `xwechat_files/<wxid>/msg/attach/...` 下加密存储（`.dat`），需要按消息所在 `message_resource.db` 的 md5 + 平台相关 image key 才能解码。两步走：
+聊天里的附件本体位于 `xwechat_files/<wxid>/msg/attach/...`、`msg/video/`、`msg/file/` 或 `message/media_*.db`，通过 `message_resource.db` 与 `hardlink.db` 解析定位。两步走：
 
 ```bash
-# 1) 先列出图片附件，拿到不透明的 attachment_id
+# 1) 列出附件，拿到不透明的 attachment_id（支持 image / video / file / voice / all）
 wx attachments "张三"
-wx attachments "AI群" --kind image -n 100
-wx attachments "AI群" --since 2026-04-01 --until 2026-04-15
+wx attachments "AI群" --kind all --since 7d -n 100
 
-# 2) 用 attachment_id 把单个资源解密写到指定路径
+# 2) 用 attachment_id 把单个资源提取/解密写到指定路径
 wx extract <attachment_id> -o ~/Desktop/photo.jpg
-wx extract <attachment_id> -o /tmp/x.jpg --overwrite
+wx extract <attachment_id> -o /tmp/video.mp4 --overwrite
 ```
 
-`attachments` 输出每条带：`attachment_id` / `kind`（当前固定 `image`）/ `type` / `local_id` / `timestamp` / `time`，群聊里另带 `sender` 和稳定身份三件套（同上文）。命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
+`attachments` 输出每条带：`attachment_id` / `kind`（`image` / `video` / `file` / `voice`）/ `type` / `local_id` / `timestamp` / `time`，群聊里另带 `sender` 和稳定身份三件套（同上文）。
 
 `extract` 报告里带：`md5` / `dat_path` / `dat_size` / `output` / `output_size` / `format`（实际识别出的图片格式：jpg / png / gif / webp / hevc 等）/ `decoder`（实际选用的解码器：`legacy_xor` / `v1_aes` / `v2`）。
 
@@ -368,11 +382,15 @@ CHAT 参数支持昵称、备注名、微信 ID，模糊匹配。不确定准确
 
 ```
 ~/.wx-cli/
-├── config.json       # 配置
-├── all_keys.json     # 数据库密钥（敏感，勿分享）
-├── daemon.sock       # Unix socket
-├── daemon.pid / .log
-└── cache/            # 解密后的数据库缓存
+├── config.json           # 配置
+├── all_keys.json         # 数据库密钥（敏感，勿分享）
+├── daemon.sock/.pid/.log # daemon IPC 与日志
+├── search_index.db       # 本地 CJK FTS5 索引
+├── cache/                # 解密缓存与公众号正文缓存
+├── storage_snapshots/    # 空间快照
+├── storage_plans/        # 安全清理计划
+├── topics/               # 跨源知识专题
+└── vault/                # Obsidian 知识库
 ```
 
 ---
