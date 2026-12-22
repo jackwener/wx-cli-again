@@ -130,7 +130,11 @@ pub fn apply_wal(wal_path: &Path, out_path: &Path, enc_key: &[u8; 32]) -> Result
             db_file.write_all(&zero_page)?;
             continue;
         }
-        let dec = decrypt_page(enc_key, page_data, if pgno == 1 { 2 } else { pgno })?;
+        // WAL frames store page 1 in the same on-disk layout as the main DB file:
+        // the first SALT_SZ bytes are the plaintext SQLCipher salt. decrypt_page(.., 1)
+        // skips the salt and restores the SQLite header; treating it as a normal page
+        // would AES-decrypt the salt and corrupt the database header.
+        let dec = decrypt_page(enc_key, page_data, pgno)?;
         db_file.seek(SeekFrom::Start(file_offset))?;
         db_file.write_all(&dec)?;
     }
@@ -199,6 +203,60 @@ mod tests {
         apply_wal(&wal_path, &db_path, &key).unwrap();
         // Original DB must remain untouched
         assert_eq!(std::fs::read(&db_path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn committed_page1_wal_frame_keeps_salt_and_restores_sqlite_header() {
+        use super::super::{RESERVE_SZ, SALT_SZ, SQLITE_HDR};
+        use aes::Aes256;
+        use cbc::cipher::{BlockEncryptMut, KeyIvInit};
+
+        let dir = std::env::temp_dir().join(format!("wx-wal-p1-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("out.db");
+        let wal_path = dir.join("out.db-wal");
+        std::fs::write(&db_path, vec![0u8; PAGE_SZ]).unwrap();
+
+        let key = [0x42u8; 32];
+        let iv = [0x24u8; 16];
+        // Plaintext body of page 1 (bytes after the 16-byte header area).
+        let body: Vec<u8> = (0..PAGE_SZ - RESERVE_SZ - SALT_SZ).map(|i| (i % 251) as u8).collect();
+        let mut blocks: Vec<aes::cipher::Block<Aes256>> =
+            body.chunks_exact(16).map(aes::cipher::Block::<Aes256>::clone_from_slice).collect();
+        cbc::Encryptor::<Aes256>::new((&key).into(), (&iv).into()).encrypt_blocks_mut(&mut blocks);
+
+        // On-disk SQLCipher page 1: plaintext salt | ciphertext | IV | HMAC.
+        let mut page = vec![0u8; PAGE_SZ];
+        page[..SALT_SZ].copy_from_slice(&[0xA5u8; SALT_SZ]);
+        let ct: Vec<u8> = blocks.iter().flat_map(|b| b.iter().copied()).collect();
+        page[SALT_SZ..PAGE_SZ - RESERVE_SZ].copy_from_slice(&ct);
+        page[PAGE_SZ - RESERVE_SZ..PAGE_SZ - RESERVE_SZ + 16].copy_from_slice(&iv);
+
+        let mut wal = vec![0u8; WAL_HDR_SZ + WAL_FRAME_HDR + PAGE_SZ];
+        wal[0..4].copy_from_slice(&WAL_MAGIC_LE.to_be_bytes());
+        wal[8..12].copy_from_slice(&(PAGE_SZ as u32).to_be_bytes());
+        wal[16..20].copy_from_slice(&0x11223344u32.to_be_bytes());
+        wal[20..24].copy_from_slice(&0x55667788u32.to_be_bytes());
+        let (c0, c1) = wal_checksum(&wal[..24], false, 0, 0);
+        wal[24..28].copy_from_slice(&c0.to_be_bytes());
+        wal[28..32].copy_from_slice(&c1.to_be_bytes());
+        let f = &mut wal[WAL_HDR_SZ..];
+        f[0..4].copy_from_slice(&1u32.to_be_bytes()); // pgno = 1
+        f[4..8].copy_from_slice(&1u32.to_be_bytes()); // commit frame, db size = 1 page
+        f[8..12].copy_from_slice(&0x11223344u32.to_be_bytes());
+        f[12..16].copy_from_slice(&0x55667788u32.to_be_bytes());
+        f[WAL_FRAME_HDR..].copy_from_slice(&page);
+        let (t0, t1) = wal_checksum(&f[..8], false, c0, c1);
+        let (n0, n1) = wal_checksum(&f[WAL_FRAME_HDR..], false, t0, t1);
+        f[16..20].copy_from_slice(&n0.to_be_bytes());
+        f[20..24].copy_from_slice(&n1.to_be_bytes());
+        std::fs::write(&wal_path, &wal).unwrap();
+
+        apply_wal(&wal_path, &db_path, &key).unwrap();
+        let out = std::fs::read(&db_path).unwrap();
+        assert_eq!(&out[..16], SQLITE_HDR);
+        assert_eq!(&out[SALT_SZ..PAGE_SZ - RESERVE_SZ], &body[..]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
