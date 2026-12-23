@@ -1,5 +1,7 @@
 # WeChat macOS 数据库解密指南：3.x vs 4.x 完整对比
 
+> 本文为 WeChat 3.x 与 4.x 的 SQLCipher 加密结构对比参考；`wx-cli` 的安装与 4.x 日常初始化流程见 [部署与初始化指南](deployment.md)，macOS 权限与签名细则见 [macOS 权限完全指南](macos-permission-guide.md)。
+
 ## 一、背景
 
 微信 macOS 版使用 SQLCipher 加密本地数据库。不同大版本的加密参数完全不同，解密方法不能混用。
