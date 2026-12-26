@@ -1,6 +1,6 @@
 {
   "name": "@jackwener/wx-cli-linux-arm64",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "wx-cli binary for Linux arm64",
   "os": [
     "linux"

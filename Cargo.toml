@@ -1,6 +1,6 @@
 [package]
 name = "wx-cli"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 description = "WeChat 4.x (macOS/Linux/Windows) local data CLI & native MCP server — decrypt SQLCipher DBs, query history, intelligence, media & PKB"
 license = "Apache-2.0"
