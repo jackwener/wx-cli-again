@@ -918,22 +918,35 @@ pub fn sanitize_filename(raw: &str, max_chars: usize) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' | '\t' => '_',
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\x7f' => '_',
+            c if (c as u32) < 0x20 => '_',
             other => other,
         })
         .collect::<String>()
         .trim()
         .trim_matches('.')
         .to_string();
-    let trimmed: String = cleaned.chars().take(max_chars).collect();
-    let upper = trimmed.to_ascii_uppercase();
-    // Windows reserved device names guard (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`)
+    // 截断后再反复去掉末尾点号与空白（Windows 创建文件时会静默剥离末尾 '.' 和空格）
+    let mut trimmed: String = cleaned.chars().take(max_chars).collect();
+    loop {
+        let next = trimmed.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+        if next.len() == trimmed.len() {
+            break;
+        }
+        trimmed = next.to_string();
+    }
+    let trimmed = trimmed.trim_start().to_string();
+    // Windows 保留设备名同时约束第一个 '.' 之前的 stem（如 CON.txt / NUL.json / COM¹）
+    let stem = trimmed.split('.').next().unwrap_or(&trimmed);
+    let upper = stem.to_ascii_uppercase();
     let reserved = matches!(
         upper.as_str(),
         "CON"
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -943,6 +956,9 @@ pub fn sanitize_filename(raw: &str, max_chars: usize) -> String {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -952,6 +968,9 @@ pub fn sanitize_filename(raw: &str, max_chars: usize) -> String {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
     );
     if trimmed.is_empty() {
         "untitled".to_string()
@@ -1093,6 +1112,11 @@ mod tests {
     #[test]
     fn sanitize_filename_guards_windows_reserved_names() {
         assert_eq!(sanitize_filename("CON", 20), "_CON");
+        assert_eq!(sanitize_filename("con.txt", 20), "_con.txt");
+        assert_eq!(sanitize_filename("CONIN$", 20), "_CONIN$");
+        assert_eq!(sanitize_filename("COM¹.md", 20), "_COM¹.md");
         assert_eq!(sanitize_filename("a/b:c?d", 20), "a_b_c_d");
+        assert_eq!(sanitize_filename("abc\x07def .", 6), "abc_de");
+        assert_eq!(sanitize_filename("hello . world", 7), "hello");
     }
 }

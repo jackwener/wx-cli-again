@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
-use super::{decrypt_page, LOCK_BYTE_PAGE, PAGE_SZ};
+use super::{clear_wal_journal_flag, decrypt_page, LOCK_BYTE_PAGE, PAGE_SZ};
 
 pub const WAL_HDR_SZ: usize = 32;
 pub const WAL_FRAME_HDR: usize = 24;
@@ -51,6 +51,10 @@ pub fn apply_wal(wal_path: &Path, out_path: &Path, enc_key: &[u8; 32]) -> Result
         WAL_MAGIC_BE => true,
         _ => return Ok(()),
     };
+    let page_sz = u32::from_be_bytes(wal_data[8..12].try_into().unwrap()) as usize;
+    if page_sz != 0 && page_sz != PAGE_SZ {
+        return Ok(());
+    }
 
     let hdr_ck0 = u32::from_be_bytes(wal_data[24..28].try_into().unwrap());
     let hdr_ck1 = u32::from_be_bytes(wal_data[28..32].try_into().unwrap());
@@ -134,7 +138,10 @@ pub fn apply_wal(wal_path: &Path, out_path: &Path, enc_key: &[u8; 32]) -> Result
         // the first SALT_SZ bytes are the plaintext SQLCipher salt. decrypt_page(.., 1)
         // skips the salt and restores the SQLite header; treating it as a normal page
         // would AES-decrypt the salt and corrupt the database header.
-        let dec = decrypt_page(enc_key, page_data, pgno)?;
+        let mut dec = decrypt_page(enc_key, page_data, pgno)?;
+        if pgno == 1 {
+            clear_wal_journal_flag(&mut dec);
+        }
         db_file.seek(SeekFrom::Start(file_offset))?;
         db_file.write_all(&dec)?;
     }

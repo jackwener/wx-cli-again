@@ -7,6 +7,8 @@ use std::collections::HashMap;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,
+    /// 优雅停止 daemon（不依赖 PID 文件）
+    Shutdown,
     Sessions {
         #[serde(default = "default_limit_20")]
         limit: usize,

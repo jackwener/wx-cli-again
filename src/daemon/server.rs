@@ -8,15 +8,20 @@ use crate::ipc::{Request, Response};
 
 /// 启动 IPC server（Unix socket / Windows named pipe）
 pub async fn serve(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>>) -> Result<()> {
+    let shutdown = Arc::new(tokio::sync::Notify::new());
     #[cfg(unix)]
-    serve_unix(db, names).await?;
+    serve_unix(db, names, shutdown).await?;
     #[cfg(windows)]
-    serve_windows(db, names).await?;
+    serve_windows(db, names, shutdown).await?;
     Ok(())
 }
 
 #[cfg(unix)]
-async fn serve_unix(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>>) -> Result<()> {
+async fn serve_unix(
+    db: Arc<DbCache>,
+    names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    shutdown: Arc<tokio::sync::Notify>,
+) -> Result<()> {
     use tokio::net::UnixListener;
     let sock_path = crate::config::sock_path();
 
@@ -36,16 +41,26 @@ async fn serve_unix(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>
     eprintln!("[server] 监听 {}", sock_path.display());
 
     loop {
-        let (stream, _) = listener.accept().await?;
-        let db2 = Arc::clone(&db);
-        let names2 = Arc::clone(&names);
-
-        tokio::spawn(async move {
-            if let Err(e) = handle_connection_unix(stream, db2, names2).await {
-                eprintln!("[server] 连接处理错误: {}", e);
+        tokio::select! {
+            _ = shutdown.notified() => {
+                eprintln!("[server] 收到 Shutdown 请求，准备优雅退出");
+                break;
             }
-        });
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let db2 = Arc::clone(&db);
+                let names2 = Arc::clone(&names);
+                let shutdown2 = Arc::clone(&shutdown);
+
+                tokio::spawn(async move {
+                    if let Err(e) = handle_connection_unix(stream, db2, names2, shutdown2).await {
+                        eprintln!("[server] 连接处理错误: {}", e);
+                    }
+                });
+            }
+        }
     }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -53,6 +68,7 @@ async fn handle_connection_unix(
     stream: tokio::net::UnixStream,
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    shutdown: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -72,8 +88,13 @@ async fn handle_connection_unix(
         }
     };
 
+    let is_shutdown = matches!(req, Request::Shutdown);
     let resp = dispatch(req, &db, &names).await;
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
+    let _ = writer.flush().await;
+    if is_shutdown {
+        shutdown.notify_waiters();
+    }
     Ok(())
 }
 
@@ -81,28 +102,38 @@ async fn handle_connection_unix(
 async fn serve_windows(
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    shutdown: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     use interprocess::local_socket::{tokio::prelude::*, GenericNamespaced, ListenerOptions};
 
-    // interprocess 的 GenericNamespaced 在 Windows 上会自动拼接 `\\.\pipe\` 前缀，
-    // 这里必须传相对名；client 端用 `\\.\pipe\wx-cli-daemon` 直接打开可以对上
-    let name = "wx-cli-daemon".to_ns_name::<GenericNamespaced>()?;
+    let pipe_name = crate::config::windows_pipe_name();
+    let name = pipe_name.as_str().to_ns_name::<GenericNamespaced>()?;
     let opts = ListenerOptions::new().name(name);
     let listener = opts.create_tokio()?;
 
-    eprintln!("[server] 监听 \\\\.\\pipe\\wx-cli-daemon");
+    eprintln!("[server] 监听 \\\\.\\pipe\\{}", pipe_name);
 
     loop {
-        let conn = listener.accept().await?;
-        let db2 = Arc::clone(&db);
-        let names2 = Arc::clone(&names);
-
-        tokio::spawn(async move {
-            if let Err(e) = handle_connection_windows(conn, db2, names2).await {
-                eprintln!("[server] 连接处理错误: {}", e);
+        tokio::select! {
+            _ = shutdown.notified() => {
+                eprintln!("[server] 收到 Shutdown 请求，准备优雅退出");
+                break;
             }
-        });
+            accepted = listener.accept() => {
+                let conn = accepted?;
+                let db2 = Arc::clone(&db);
+                let names2 = Arc::clone(&names);
+                let shutdown2 = Arc::clone(&shutdown);
+
+                tokio::spawn(async move {
+                    if let Err(e) = handle_connection_windows(conn, db2, names2, shutdown2).await {
+                        eprintln!("[server] 连接处理错误: {}", e);
+                    }
+                });
+            }
+        }
     }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -110,6 +141,7 @@ async fn handle_connection_windows(
     conn: interprocess::local_socket::tokio::Stream,
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    shutdown: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     let (reader, mut writer) = tokio::io::split(conn);
     let mut lines = BufReader::new(reader).lines();
@@ -128,8 +160,13 @@ async fn handle_connection_windows(
         }
     };
 
+    let is_shutdown = matches!(req, Request::Shutdown);
     let resp = dispatch(req, &db, &names).await;
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
+    let _ = writer.flush().await;
+    if is_shutdown {
+        shutdown.notify_waiters();
+    }
     Ok(())
 }
 
@@ -146,7 +183,16 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
     };
 
     match req {
-        Ping => Response::ok(serde_json::json!({ "pong": true })),
+        Ping => Response::ok(serde_json::json!({
+            "pong": true,
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "contacts": names_arc.map.len(),
+        })),
+        Shutdown => Response::ok(serde_json::json!({
+            "stopping": true,
+            "pid": std::process::id(),
+        })),
         Sessions {
             limit,
             with_meta,

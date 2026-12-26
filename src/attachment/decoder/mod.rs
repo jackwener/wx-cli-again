@@ -78,7 +78,7 @@ pub fn dispatch(dat_bytes: &[u8], v2_key: V2KeyMaterial<'_>) -> Result<DecodedIm
 /// 与上游 `decode_image.py::detect_image_format` 一致；新增 wxgf (HEVC 裸流) 的探测，
 /// 因为 V2 解码后产物可能直接是 wxgf 容器。
 pub fn detect_image_format(bytes: &[u8]) -> &'static str {
-    if bytes.len() >= 4 && &bytes[..4] == b"wxgf" {
+    if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"wxgf") {
         return "hevc";
     }
     if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {

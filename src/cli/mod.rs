@@ -1097,10 +1097,58 @@ pub enum DaemonCommands {
 }
 
 pub fn run() {
+    let json_mode = std::env::args_os().any(|a| a == "--json");
     let cli = Cli::parse();
     if let Err(e) = dispatch(cli) {
-        eprintln!("错误: {}", e);
+        if json_mode {
+            let msg = format!("{:#}", e);
+            let (code, hint) = classify_cli_error(&msg);
+            let payload = serde_json::json!({
+                "error": msg,
+                "code": code,
+                "hint": hint,
+            });
+            if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                eprintln!("{}", s);
+            } else {
+                eprintln!("错误: {}", e);
+            }
+        } else {
+            eprintln!("错误: {}", e);
+        }
         std::process::exit(1);
+    }
+}
+
+fn classify_cli_error(msg: &str) -> (&'static str, Option<&'static str>) {
+    if msg.contains("Low Integrity") || msg.contains("Low Mandatory Level") {
+        (
+            "low_integrity",
+            Some("请通过 install.ps1 安装到 %LOCALAPPDATA%\\wx-cli 或执行 icacls <exe> /setintegritylevel Medium"),
+        )
+    } else if msg.contains("匹配到") && msg.contains("请改用精确") {
+        (
+            "ambiguous_contact",
+            Some("请改传候选列表中的精确 username（如 wxid_... 或 ...@chatroom）"),
+        )
+    } else if msg.contains("找不到联系人") {
+        (
+            "contact_not_found",
+            Some("可先运行 `wx contacts --query <关键词>` 或 `wx sessions` 查询精确 username"),
+        )
+    } else if msg.contains("无法写入") || msg.contains("权限不足") || msg.contains("拒绝访问") {
+        (
+            "permission_denied",
+            Some("检查 ~/.wx-cli 目录权限或当前进程权限级别"),
+        )
+    } else if msg.contains("config.json") || msg.contains("all_keys.json") || msg.contains("请先 wx init") {
+        ("not_initialized", Some("请先运行 `wx init` 完成初始化"))
+    } else if msg.contains("HMAC") || msg.contains("密钥") {
+        ("key_error", Some(crate::config::RECOMMENDED_KEY_EXTRACT_HINT))
+    } else if msg.contains("超时") {
+        ("timeout", Some("检查 `wx daemon status` 与 `wx daemon logs`"))
+    } else {
+        ("error", None)
     }
 }
 

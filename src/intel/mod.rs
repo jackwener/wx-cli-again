@@ -1260,7 +1260,7 @@ pub fn analyze_reactivation(dataset: &BatchDataset, now_ts: i64) -> Value {
 /// Zero-AI commercial / sales lead signal radar with 1-hour merge window & follow-up status.
 pub fn analyze_leads(dataset: &BatchDataset) -> Value {
     static PHONE_RE: OnceLock<Regex> = OnceLock::new();
-    let phone_re = PHONE_RE.get_or_init(|| Regex::new(r"(?<!\d)1[3-9]\d{9}(?!\d)").unwrap_or_else(|_| Regex::new(r"1[3-9]\d{9}").unwrap()));
+    let phone_re = PHONE_RE.get_or_init(|| Regex::new(r"(?:^|\D)1[3-9]\d{9}(?:\D|$)").unwrap());
 
     let mut leads = Vec::new();
     for chat in &dataset.chats {

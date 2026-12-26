@@ -11,8 +11,8 @@ use super::cache::DbCache;
 use super::query::{
     add_sender_identity, appmsg_type_code, appmsg_url_for_message, attach_type_fields,
     chat_type_of, decompress_message, find_msg_shards, fmt_content, fmt_time, fmt_type,
-    get_content_bytes, load_group_nicknames, load_id2u, q_sessions, resolve_username, sender_label,
-    sender_username, type_code, type_id, Names,
+    get_content_bytes, load_group_nicknames, load_id2u, q_sessions, resolve_chat_strict,
+    sender_label, sender_username, type_code, type_id, Names,
 };
 
 /// Decode a protobuf varint starting at `offset`.
@@ -343,7 +343,13 @@ pub async fn q_contacts_filtered(
 
     let total = contacts.len();
     contacts.truncate(limit);
-    Ok(json!({ "contacts": contacts, "total": total }))
+    let count = contacts.len();
+    Ok(json!({
+        "contacts": contacts,
+        "count": count,
+        "total": total,
+        "has_more": total > count,
+    }))
 }
 
 /// `wx common-groups`: exact wxid membership intersection across `chatroom_member` + optional introducer ranking.
@@ -361,13 +367,11 @@ pub async fn q_common_groups(
     // Resolve target usernames
     let mut target_users: Vec<(String, String)> = Vec::new();
     for c in &chats {
-        let u = resolve_username(c, names)
-            .with_context(|| format!("找不到联系人: {}", c))?;
+        let u = resolve_chat_strict(db, names, c, false).await?;
         target_users.push((u.clone(), names.display(&u)));
     }
     let intro_target = if let Some(ref target) = intro_for {
-        let u = resolve_username(target, names)
-            .with_context(|| format!("找不到联系人: {}", target))?;
+        let u = resolve_chat_strict(db, names, target, false).await?;
         Some((u.clone(), names.display(&u)))
     } else {
         None
@@ -556,10 +560,7 @@ pub async fn q_announcements(
         anyhow::bail!("无法解密 contact/contact.db");
     };
     let filter_uname = match chat.as_deref() {
-        Some(c) => Some(
-            resolve_username(c, names)
-                .with_context(|| format!("找不到群聊: {}", c))?,
-        ),
+        Some(c) => Some(resolve_chat_strict(db, names, c, false).await?),
         None => None,
     };
     let names_map = names.map.clone();
@@ -648,8 +649,7 @@ pub async fn q_context(
     if local_id.is_none() && timestamp.is_none() {
         anyhow::bail!("请提供 --local-id 或 --timestamp");
     }
-    let username =
-        resolve_username(chat, names).with_context(|| format!("找不到联系人: {}", chat))?;
+    let username = resolve_chat_strict(db, names, chat, true).await?;
     let display = names.display(&username);
     let is_group = chat_type_of(&username, names) == "group";
     let (shards, _) = find_msg_shards(db, names, &username, None, None).await?;
@@ -816,7 +816,7 @@ pub async fn q_revoked(
     limit: usize,
 ) -> Result<Value> {
     let target_chats: Vec<String> = if let Some(c) = chat {
-        let u = resolve_username(&c, names).with_context(|| format!("找不到联系人: {}", c))?;
+        let u = resolve_chat_strict(db, names, &c, true).await?;
         vec![u]
     } else {
         let sess = q_sessions(db, names, 60, false, false).await?;
@@ -932,9 +932,8 @@ pub async fn q_batch_history(
     let mut targets: Vec<(String, i64, i64)> = Vec::new(); // (username, unread, last_ts)
     if let Some(chat_list) = chats {
         for c in chat_list {
-            if let Some(u) = resolve_username(&c, names) {
-                targets.push((u, 0, 0));
-            }
+            let u = resolve_chat_strict(db, names, &c, true).await?;
+            targets.push((u, 0, 0));
         }
     } else {
         let sess = q_sessions(db, names, max_chats.saturating_mul(3).clamp(30, 300), false, false).await?;

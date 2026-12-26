@@ -1,10 +1,10 @@
-//! V2 image AES key 提取 — 平台相关。
+//! V2 image AES key 离线提取 — 平台相关（零进程触碰）。
 //!
 //! 路径：
 //! - macOS：磁盘派生（`key_<uin>_*.statistic` 文件名拿 uin → `md5(str(uin) + wxid)[:16]`）
-//!   + brute-force fallback（`md5(str(uin))[:4] == wxid_suffix` 枚举 2^24）
-//! - Windows：扫 `Weixin.exe` 内存，匹配 `[a-zA-Z0-9]{32}` 候选，按已知 AES ciphertext-block
-//!   反验（`find_image_key.py` / `find_image_key.c` 已写实）
+//!   + 纯离线 brute-force fallback（`md5(str(uin))[:4] == wxid_suffix` 枚举 2^24）
+//! - Windows：磁盘派生（`WX_KVCOMM_DIR` / `%APPDATA%` / `%LOCALAPPDATA%` 下 `key_<uin>_*.statistic`）
+//!   + 纯离线 brute-force fallback，绝不在 daemon/查询路径触碰 `Weixin.exe` 进程
 //! - Linux：从 `~/.xwechat/net/kvcomm/`（或 `WX_KVCOMM_DIR`）文件名提取 uin/code → `md5(str(code) + wxid)[:16]`
 
 #[cfg(target_os = "linux")]
@@ -47,24 +47,82 @@ pub trait ImageKeyProvider {
     }
 }
 
-/// 平台默认实现。
+/// 当离线 V2 图片密钥推导未命中时的统一可操作提示（daemon/查询绝不触碰微信进程）。
+pub const IMAGE_KEY_MISSING_HINT: &str =
+    "提示：出于安全考虑，查询/daemon 不会扫描微信进程内存。\
+     请设置 WX_KVCOMM_DIR 指向包含 key_<uin>_*.statistic 的目录，\
+     或显式设置 WX_IMAGE_AES_KEY（16字节ASCII或32位hex，可选 WX_IMAGE_XOR_KEY=0x..）后重试。";
+
+/// 解析显式环境变量 `WX_IMAGE_AES_KEY`（16 字节 ASCII 或 32 位 hex）与可选 `WX_IMAGE_XOR_KEY`。
+pub(crate) fn env_override_image_key() -> Option<Result<ImageKeyMaterial>> {
+    let raw = std::env::var("WX_IMAGE_AES_KEY").ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let xor = std::env::var("WX_IMAGE_XOR_KEY").ok();
+    Some(parse_env_image_key(&raw, xor.as_deref()))
+}
+
+pub(crate) fn parse_env_image_key(aes_raw: &str, xor_raw: Option<&str>) -> Result<ImageKeyMaterial> {
+    let trimmed = aes_raw.trim();
+    let mut aes_key = [0u8; 16];
+    if trimmed.len() == 16 && trimmed.is_ascii() {
+        aes_key.copy_from_slice(trimmed.as_bytes());
+    } else if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        for i in 0..16 {
+            aes_key[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+                .map_err(|e| anyhow::anyhow!("WX_IMAGE_AES_KEY 解析失败: {}", e))?;
+        }
+    } else {
+        anyhow::bail!(
+            "WX_IMAGE_AES_KEY 必须是 16 字节 ASCII 或 32 位 hex（当前长度 {}）",
+            trimmed.len()
+        );
+    }
+
+    let xor_key = match xor_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let h = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+            if h.len() != 2 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                anyhow::bail!("WX_IMAGE_XOR_KEY 必须是两位 hex（如 0x88），当前: {}", s);
+            }
+            u8::from_str_radix(h, 16)
+                .map_err(|e| anyhow::anyhow!("WX_IMAGE_XOR_KEY 解析失败: {}", e))?
+        }
+        None => 0x88,
+    };
+
+    Ok(ImageKeyMaterial { aes_key, xor_key })
+}
+
+struct EnvOverrideProvider {
+    inner: Box<dyn ImageKeyProvider + Send + Sync>,
+}
+
+impl ImageKeyProvider for EnvOverrideProvider {
+    fn get_key(&self, wxid: &str) -> Result<ImageKeyMaterial> {
+        if let Some(overridden) = env_override_image_key() {
+            return overridden;
+        }
+        self.inner.get_key(wxid)
+    }
+}
+
+/// 平台默认实现（自动叠加 `WX_IMAGE_AES_KEY` / `WX_IMAGE_XOR_KEY` 显式覆盖）。
 pub fn default_provider() -> Option<Box<dyn ImageKeyProvider + Send + Sync>> {
     #[cfg(target_os = "macos")]
-    {
-        return Some(Box::new(macos::MacosImageKeyProvider::from_current_config()));
-    }
+    let inner: Option<Box<dyn ImageKeyProvider + Send + Sync>> =
+        Some(Box::new(macos::MacosImageKeyProvider::from_current_config()));
     #[cfg(target_os = "windows")]
-    {
-        return Some(Box::new(windows::WindowsImageKeyProvider::from_current_config()));
-    }
+    let inner: Option<Box<dyn ImageKeyProvider + Send + Sync>> =
+        Some(Box::new(windows::WindowsImageKeyProvider::from_current_config()));
     #[cfg(target_os = "linux")]
-    {
-        return Some(Box::new(linux::LinuxImageKeyProvider::from_current_config()));
-    }
+    let inner: Option<Box<dyn ImageKeyProvider + Send + Sync>> =
+        Some(Box::new(linux::LinuxImageKeyProvider::from_current_config()));
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        None
-    }
+    let inner: Option<Box<dyn ImageKeyProvider + Send + Sync>> = None;
+
+    inner.map(|inner| Box::new(EnvOverrideProvider { inner }) as Box<dyn ImageKeyProvider + Send + Sync>)
 }
 
 pub(crate) fn configured_db_dir_for_wxid(configured_db_dir: &Path, requested_wxid: &str) -> PathBuf {
@@ -321,7 +379,7 @@ fn regex32() -> &'static Regex {
 
 #[cfg(test)]
 mod tests {
-    use super::{ascii_alnum_candidates, normalize_wxid, same_wxid};
+    use super::{ascii_alnum_candidates, normalize_wxid, parse_env_image_key, same_wxid};
 
     #[test]
     fn regex_candidates_respect_boundaries() {
@@ -341,5 +399,26 @@ mod tests {
         assert_eq!(normalize_wxid("wxid_abc_def"), "wxid_abc");
         assert_eq!(normalize_wxid("your_wxid_a1b2"), "your_wxid");
         assert!(same_wxid("your_wxid_a1b2", "your_wxid"));
+    }
+
+    #[test]
+    fn parse_env_image_key_accepts_ascii_and_hex_and_rejects_bad_input() {
+        let k1 = parse_env_image_key("0123456789abcdef", None).unwrap();
+        assert_eq!(&k1.aes_key, b"0123456789abcdef");
+        assert_eq!(k1.xor_key, 0x88);
+
+        let k2 = parse_env_image_key(
+            "00112233445566778899aabbccddeeff",
+            Some("0x4a"),
+        )
+        .unwrap();
+        assert_eq!(
+            k2.aes_key,
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+        );
+        assert_eq!(k2.xor_key, 0x4a);
+
+        assert!(parse_env_image_key("too-short", None).is_err());
+        assert!(parse_env_image_key("0123456789abcdef", Some("xyz")).is_err());
     }
 }

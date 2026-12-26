@@ -44,6 +44,8 @@ curl -fsSL https://raw.githubusercontent.com/jackwener/wx-cli-again/main/install
 irm https://raw.githubusercontent.com/jackwener/wx-cli-again/main/install.ps1 | iex
 ```
 
+> **Windows 沙箱提示**：若通过 AI Agent 在沙箱工作区直接下载 `wx.exe`，文件可能继承 `Low Mandatory Level` 标签导致普通权限无法写入 `~/.wx-cli`。优先使用上方 `install.ps1` 安装到 `%LOCALAPPDATA%\wx-cli`，或手动解除标签：`icacls wx.exe /setintegritylevel Medium`。
+
 ### 方式二：GitHub Release 预编译包
 
 从 [Releases](https://github.com/jackwener/wx-cli-again/releases) 下载对应平台二进制：

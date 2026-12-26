@@ -93,8 +93,18 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
         ..ScanOptions::default()
     };
     if let Some(secs) = hook_seconds {
-        opts.hook_seconds = secs;
-        opts.auto_hook = secs > 0;
+        #[cfg(windows)]
+        {
+            eprintln!(
+                "[wx] 提示：Windows 内存扫描为即时模式，--hook-seconds={} 仅用于 macOS LLDB 捕获，已忽略。",
+                secs
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            opts.hook_seconds = secs;
+            opts.auto_hook = secs > 0;
+        }
     }
     let scanned = scanner::scan_keys_with_options(&db_dir, opts)?;
     // scan 内部已合并 known；再 merge 一次保证兜底
@@ -211,6 +221,18 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
         );
         println!(
             "  · 密钥落盘 ~/.wx-cli/all_keys.json 后，日常查询无需 sudo，也不再依赖附加微信进程。"
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        println!();
+        println!("[Windows] 说明：");
+        println!(
+            "  · 密钥落盘 ~/.wx-cli/all_keys.json 后，日常查询与 daemon 全程离线只读，无需管理员权限，也不再触碰 Weixin.exe 进程。"
+        );
+        println!(
+            "  · 若通过 Agent 沙箱下载二进制，请确保 wx.exe 不带 Low 完整性标签（优先使用官方 install.ps1 安装到 %LOCALAPPDATA%\\wx-cli）。"
         );
     }
 

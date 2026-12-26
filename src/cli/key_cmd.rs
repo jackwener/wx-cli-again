@@ -195,14 +195,27 @@ pub fn cmd_key_set(db_name: &str, enc_key: &str) -> Result<()> {
 }
 
 pub fn cmd_key_extract(hook_seconds: Option<u64>) -> Result<()> {
-    println!(
-        "提取密钥（内存扫描 + 可选 LLDB hook；推荐：{}）…",
-        config::RECOMMENDED_KEY_EXTRACT
-    );
+    #[cfg(target_os = "windows")]
+    {
+        if hook_seconds.is_some() {
+            eprintln!("提示: --hook-seconds 仅在 macOS 上生效，Windows 上将忽略该参数");
+        }
+        println!(
+            "提取密钥（Windows 内存扫描；推荐：{}）…",
+            config::RECOMMENDED_KEY_EXTRACT
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        println!(
+            "提取密钥（内存扫描 + 可选 LLDB hook；推荐：{}）…",
+            config::RECOMMENDED_KEY_EXTRACT
+        );
+    }
     #[cfg(unix)]
     if unsafe { libc::geteuid() } != 0 {
         eprintln!(
-            "警告: 建议使用 {}，以便 task_for_pid 读取进程内存",
+            "警告: 建议使用 {}，以便读取进程内存",
             config::RECOMMENDED_KEY_EXTRACT
         );
     }
