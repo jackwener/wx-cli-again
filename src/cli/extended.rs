@@ -57,6 +57,86 @@ pub fn cmd_context(
     print_value(&resp.data, &resolve(json_out))
 }
 
+pub fn cmd_record(
+    chat: String,
+    local_id: Option<i64>,
+    list: bool,
+    limit: usize,
+    format: String,
+    output: Option<String>,
+    json_out: bool,
+) -> Result<()> {
+    let resp = transport::send(Request::Record {
+        chat,
+        local_id,
+        list,
+        limit,
+    })?;
+
+    if list {
+        let content = if json_out || format == "json" {
+            serde_json::to_string_pretty(&resp.data)?
+        } else {
+            serde_yaml::to_string(&resp.data)?
+        };
+        if let Some(ref path) = output {
+            if let Some(parent) = Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(path, &content)?;
+            println!("已写入合并转发列表到 {}", path);
+        } else {
+            print!("{}", content);
+            if !content.ends_with('\n') {
+                println!();
+            }
+        }
+        return Ok(());
+    }
+
+    let eff_format = if json_out { "json" } else { format.as_str() };
+    let rendered = match eff_format {
+        "json" => serde_json::to_string_pretty(&resp.data)?,
+        "yaml" => serde_yaml::to_string(&resp.data)?,
+        "txt" | "markdown" => {
+            let parsed = crate::daemon::record::ParsedRecord {
+                title: resp.data["title"].as_str().unwrap_or("").to_string(),
+                desc: resp.data["desc"].as_str().unwrap_or("").to_string(),
+                item_count: resp.data["item_count"].as_u64().unwrap_or(0) as usize,
+                truncated: resp.data["truncated"].as_bool().unwrap_or(false),
+                items: serde_json::from_value(resp.data["items"].clone()).unwrap_or_default(),
+            };
+            if eff_format == "txt" {
+                parsed.format_text()
+            } else {
+                parsed.format_markdown(
+                    resp.data["chat"].as_str().unwrap_or(""),
+                    resp.data["sender"].as_str().unwrap_or(""),
+                    resp.data["time"].as_str().unwrap_or(""),
+                    resp.data["local_id"].as_i64().unwrap_or(0),
+                )
+            }
+        }
+        _ => serde_json::to_string_pretty(&resp.data)?,
+    };
+
+    if let Some(ref path) = output {
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, &rendered)?;
+        let count = resp.data["item_count"].as_u64().unwrap_or(0);
+        println!("已完整导出 {} 条合并聊天记录到 {}", count, path);
+    } else {
+        println!("{}", rendered);
+    }
+    Ok(())
+}
+
 pub fn cmd_revoked(
     chat: Option<String>,
     since: Option<String>,

@@ -2,6 +2,7 @@ pub mod cache;
 pub mod meta;
 pub mod query;
 pub mod query_ext;
+pub mod record;
 pub mod server;
 pub mod shard_meta;
 
