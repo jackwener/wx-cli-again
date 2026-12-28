@@ -377,14 +377,26 @@ impl DbCache {
 
         let src2 = src.clone();
         let key2 = key_hex.clone();
-        let online = tokio::task::spawn_blocking(move || sqlcipher::open_encrypted_readonly(&src2, &key2))
-            .await
-            .context("online open task join failed")?;
+        let online = tokio::task::spawn_blocking(move || {
+            let wal_path = wal_path_for(&src2);
+            if wal::inspect_wal(&wal_path) == wal::WalInspection::ZeroSeededCommitted {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            sqlcipher::open_encrypted_readonly(&src2, &key2).map(Some)
+        })
+        .await
+        .context("online open task join failed")?;
 
         match online {
-            Ok(conn) => {
+            Ok(Some(conn)) => {
                 // 不刷屏：仅在 debug 或首次可考虑日志；这里用安静路径
                 return Ok(Some((conn, CacheMode::Online)));
+            }
+            Ok(None) => {
+                eprintln!(
+                    "[cache] 检测到零种子已提交 WAL {}，绕过 online 路径走校验缓存恢复",
+                    rel_key
+                );
             }
             Err(e) => {
                 eprintln!(
@@ -1292,5 +1304,143 @@ mod tests {
             "restart-seed",
             "restart + WAL-only change should still reuse cached DB and avoid full_decrypt"
         );
+    }
+
+    #[tokio::test]
+    async fn open_query_conn_recovers_zero_seeded_sqlcipher_wal_without_mutating_source() {
+        let root = unique_tmpdir("zero-seed-e2e");
+        let work_dir = root.join("writer");
+        let db_dir = root.join("db_storage");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let raw_key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let salt_hex = "aabbccddeeff00112233445566778899";
+        let src_writer = work_dir.join("msg.db");
+        {
+            let wconn = Connection::open(&src_writer).unwrap();
+            wconn
+                .execute_batch(&format!(
+                    "PRAGMA key = \"x'{raw_key_hex}{salt_hex}'\";
+                     PRAGMA cipher_page_size = 4096;
+                     PRAGMA kdf_iter = 256000;
+                     PRAGMA cipher_hmac_algorithm = HMAC_SHA512;
+                     PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;
+                     PRAGMA journal_mode = WAL;
+                     PRAGMA wal_autocheckpoint = 0;
+                     CREATE TABLE msgs(body TEXT);
+                     INSERT INTO msgs VALUES ('checkpointed-v1');
+                     PRAGMA wal_checkpoint(TRUNCATE);
+                     INSERT INTO msgs VALUES ('zero-seeded-v2');"
+                ))
+                .unwrap();
+
+            // Copy live .db + uncheckpointed .db-wal before closing writer
+            let rel_path = db_dir.join("message_0.db");
+            let rel_wal = wal_path_for(&rel_path);
+            std::fs::copy(&src_writer, &rel_path).unwrap();
+            let mut wal_bytes = std::fs::read(wal_path_for(&src_writer)).unwrap();
+            assert!(wal_bytes.len() > wal::WAL_HDR_SZ);
+
+            // Re-sign valid WAL frames using (0, 0) checksum seed (Linux WeChat 4.1.x quirk)
+            let magic = u32::from_be_bytes(wal_bytes[0..4].try_into().unwrap());
+            let big_endian = magic == 0x377f_0683;
+            let s1 = u32::from_be_bytes(wal_bytes[16..20].try_into().unwrap());
+            let s2 = u32::from_be_bytes(wal_bytes[20..24].try_into().unwrap());
+            let frame_sz = wal::WAL_FRAME_HDR + crypto::PAGE_SZ;
+            let mut c0 = 0u32;
+            let mut c1 = 0u32;
+            let mut pos = wal::WAL_HDR_SZ;
+            while pos + frame_sz <= wal_bytes.len() {
+                let fs1 = u32::from_be_bytes(wal_bytes[pos + 8..pos + 12].try_into().unwrap());
+                let fs2 = u32::from_be_bytes(wal_bytes[pos + 12..pos + 16].try_into().unwrap());
+                if fs1 != s1 || fs2 != s2 {
+                    break;
+                }
+                let (t0, t1) = wal::wal_checksum(&wal_bytes[pos..pos + 8], big_endian, c0, c1);
+                let (n0, n1) = wal::wal_checksum(
+                    &wal_bytes[pos + wal::WAL_FRAME_HDR..pos + frame_sz],
+                    big_endian,
+                    t0,
+                    t1,
+                );
+                wal_bytes[pos + 16..pos + 20].copy_from_slice(&n0.to_be_bytes());
+                wal_bytes[pos + 20..pos + 24].copy_from_slice(&n1.to_be_bytes());
+                c0 = n0;
+                c1 = n1;
+                pos += frame_sz;
+            }
+            std::fs::write(&rel_wal, &wal_bytes).unwrap();
+            drop(wconn);
+
+            // Confirm standard SQLCipher alone misses zero-seeded-v2 on a throwaway copy
+            let raw_dir = root.join("raw_sqlcipher_check");
+            std::fs::create_dir_all(&raw_dir).unwrap();
+            let raw_db = raw_dir.join("message_0.db");
+            let raw_wal = wal_path_for(&raw_db);
+            std::fs::copy(&rel_path, &raw_db).unwrap();
+            std::fs::copy(&rel_wal, &raw_wal).unwrap();
+            let raw_conn = Connection::open(&raw_db).unwrap();
+            raw_conn
+                .execute_batch(&format!(
+                    "PRAGMA key = \"x'{raw_key_hex}{salt_hex}'\";
+                     PRAGMA cipher_page_size = 4096;
+                     PRAGMA kdf_iter = 256000;
+                     PRAGMA cipher_hmac_algorithm = HMAC_SHA512;
+                     PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;"
+                ))
+                .unwrap();
+            let online_rows: Vec<String> = raw_conn
+                .prepare("SELECT body FROM msgs ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(online_rows, vec!["checkpointed-v1"]);
+            drop(raw_conn);
+
+            assert_eq!(
+                wal::inspect_wal(&rel_wal),
+                wal::WalInspection::ZeroSeededCommitted
+            );
+            assert!(
+                sqlcipher::open_encrypted_readonly(&rel_path, raw_key_hex).is_err(),
+                "zero-risk online path must skip active -wal sources"
+            );
+
+            // Now verify DbCache::open_query_conn detects zero-seeded WAL and recovers v2
+            let rel_wal_before = std::fs::read(&rel_wal).unwrap();
+            let mut all_keys = HashMap::new();
+            all_keys.insert("message_0.db".to_string(), raw_key_hex.to_string());
+            let cache = DbCache::with_dirs(
+                db_dir.clone(),
+                cache_dir.clone(),
+                cache_dir.join("_mtimes.json"),
+                all_keys,
+            )
+            .await
+            .unwrap();
+
+            let (conn, mode) = cache
+                .open_query_conn("message_0.db")
+                .await
+                .unwrap()
+                .expect("open_query_conn must succeed");
+            assert_ne!(mode, CacheMode::Online);
+            let rows: Vec<String> = conn
+                .prepare("SELECT body FROM msgs ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(rows, vec!["checkpointed-v1", "zero-seeded-v2"]);
+            // Live source WAL must remain completely untouched
+            assert_eq!(std::fs::read(&rel_wal).unwrap(), rel_wal_before);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
