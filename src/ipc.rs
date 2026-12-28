@@ -7,6 +7,8 @@ use std::collections::HashMap;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,
+    /// 优雅停止 daemon（不依赖 PID 文件）
+    Shutdown,
     Sessions {
         #[serde(default = "default_limit_20")]
         limit: usize,
@@ -90,6 +92,16 @@ pub enum Request {
         before: usize,
         #[serde(default = "default_context_10")]
         after: usize,
+    },
+    /// 列出或完整展开合并转发聊天记录合集（appmsg_type == 19）
+    Record {
+        chat: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        list: bool,
+        #[serde(default = "default_limit_20")]
+        limit: usize,
     },
     /// 撤回消息审计
     Revoked {

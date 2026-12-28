@@ -65,7 +65,7 @@ pub fn warning_lines(data: &serde_json::Value) -> Vec<String> {
 
     if !unknown_shards.is_empty() {
         lines.push(format!(
-            "磁盘上发现 daemon 不认识的分片 {}，结果可能不完整；请在本机 Terminal 运行 {}",
+            "磁盘上发现 daemon 不认识的分片 {}，结果可能不完整；请运行 {}",
             unknown_shards.join(", "),
             crate::config::RECOMMENDED_KEY_EXTRACT_HINT
         ));

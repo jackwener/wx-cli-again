@@ -77,7 +77,10 @@ fn derive_key_for_paths(db_dir: &Path, attach_dir: &Path) -> Result<ImageKeyMate
         }
     }
 
-    bail!("macOS V2 图片 key 派生失败")
+    bail!(
+        "macOS V2 图片 key 派生失败。\n{}",
+        super::IMAGE_KEY_MISSING_HINT
+    )
 }
 
 fn find_via_kvcomm(db_dir: &Path, templates: &[[u8; 16]]) -> Result<Option<ImageKeyMaterial>> {

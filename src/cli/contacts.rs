@@ -14,10 +14,5 @@ pub fn cmd_contacts(
         label,
         limit,
     })?;
-    let contacts = resp
-        .data
-        .get("contacts")
-        .cloned()
-        .unwrap_or(serde_json::Value::Array(vec![]));
-    print_value(&contacts, &resolve(json))
+    print_value(&resp.data, &resolve(json))
 }

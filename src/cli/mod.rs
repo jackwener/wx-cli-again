@@ -149,6 +149,34 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// 完整展开或列出合并转发聊天记录合集（不截断 10 条，支持嵌套与文件元数据）
+    Record {
+        /// 聊天对象名称（支持模糊匹配）
+        chat: String,
+        /// 指定合并转发消息的 local_id（留空默认取该会话最新一条合集）
+        #[arg(long)]
+        local_id: Option<i64>,
+        /// 仅列出该会话中的合并转发合集清单
+        #[arg(long)]
+        list: bool,
+        /// `--list` 时最多列出条数
+        #[arg(short = 'n', long, default_value = "20")]
+        limit: usize,
+        /// 导出格式（非 `--list` 时生效）
+        #[arg(
+            short = 'f',
+            long,
+            default_value = "markdown",
+            value_parser = ["markdown", "txt", "json", "yaml"]
+        )]
+        format: String,
+        /// 输出文件路径（省略则打印到 stdout）
+        #[arg(short = 'o', long)]
+        output: Option<String>,
+        /// 输出完整结构化 JSON（等价于 `-f json`）
+        #[arg(long)]
+        json: bool,
+    },
     /// 搜索消息（加 --fast 走本地 CJK FTS5 毫秒级索引）
     Search {
         /// 搜索关键词
@@ -1097,10 +1125,58 @@ pub enum DaemonCommands {
 }
 
 pub fn run() {
+    let json_mode = std::env::args_os().any(|a| a == "--json");
     let cli = Cli::parse();
     if let Err(e) = dispatch(cli) {
-        eprintln!("错误: {}", e);
+        if json_mode {
+            let msg = format!("{:#}", e);
+            let (code, hint) = classify_cli_error(&msg);
+            let payload = serde_json::json!({
+                "error": msg,
+                "code": code,
+                "hint": hint,
+            });
+            if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                eprintln!("{}", s);
+            } else {
+                eprintln!("错误: {}", e);
+            }
+        } else {
+            eprintln!("错误: {}", e);
+        }
         std::process::exit(1);
+    }
+}
+
+fn classify_cli_error(msg: &str) -> (&'static str, Option<&'static str>) {
+    if msg.contains("Low Integrity") || msg.contains("Low Mandatory Level") {
+        (
+            "low_integrity",
+            Some("请通过 install.ps1 安装到 %LOCALAPPDATA%\\wx-cli 或执行 icacls <exe> /setintegritylevel Medium"),
+        )
+    } else if msg.contains("匹配到") && msg.contains("请改用精确") {
+        (
+            "ambiguous_contact",
+            Some("请改传候选列表中的精确 username（如 wxid_... 或 ...@chatroom）"),
+        )
+    } else if msg.contains("找不到联系人") {
+        (
+            "contact_not_found",
+            Some("可先运行 `wx contacts --query <关键词>` 或 `wx sessions` 查询精确 username"),
+        )
+    } else if msg.contains("无法写入") || msg.contains("权限不足") || msg.contains("拒绝访问") {
+        (
+            "permission_denied",
+            Some("检查 ~/.wx-cli 目录权限或当前进程权限级别"),
+        )
+    } else if msg.contains("config.json") || msg.contains("all_keys.json") || msg.contains("请先 wx init") {
+        ("not_initialized", Some("请先运行 `wx init` 完成初始化"))
+    } else if msg.contains("HMAC") || msg.contains("密钥") {
+        ("key_error", Some(crate::config::RECOMMENDED_KEY_EXTRACT_HINT))
+    } else if msg.contains("超时") {
+        ("timeout", Some("检查 `wx daemon status` 与 `wx daemon logs`"))
+    } else {
+        ("error", None)
     }
 }
 
@@ -1165,6 +1241,15 @@ fn dispatch(cli: Cli) -> Result<()> {
             after,
             json,
         } => extended::cmd_context(chat, local_id, timestamp, before, after, json),
+        Commands::Record {
+            chat,
+            local_id,
+            list,
+            limit,
+            format,
+            output,
+            json,
+        } => extended::cmd_record(chat, local_id, list, limit, format, output, json),
         Commands::Search {
             keyword,
             chats,
@@ -1700,6 +1785,9 @@ mod clap_msg_type_wiring_tests {
             vec!["wx", "common-groups", "--intro", "Alice"],
             vec!["wx", "announcements"],
             vec!["wx", "context", "Alice", "--local-id", "42"],
+            vec!["wx", "record", "Alice"],
+            vec!["wx", "record", "Alice", "--list", "-n", "10"],
+            vec!["wx", "record", "Alice", "--local-id", "42", "-f", "markdown", "-o", "out.md"],
             vec!["wx", "revoked", "--since", "7d"],
             vec!["wx", "index", "status"],
             vec!["wx", "storage", "summary", "--top", "10"],

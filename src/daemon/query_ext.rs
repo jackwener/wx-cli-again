@@ -11,8 +11,8 @@ use super::cache::DbCache;
 use super::query::{
     add_sender_identity, appmsg_type_code, appmsg_url_for_message, attach_type_fields,
     chat_type_of, decompress_message, find_msg_shards, fmt_content, fmt_time, fmt_type,
-    get_content_bytes, load_group_nicknames, load_id2u, q_sessions, resolve_username, sender_label,
-    sender_username, type_code, type_id, Names,
+    get_content_bytes, load_group_nicknames, load_id2u, q_sessions, resolve_chat_strict,
+    resolve_message_sender, sender_label, sender_username, type_code, type_id, Names,
 };
 
 /// Decode a protobuf varint starting at `offset`.
@@ -343,7 +343,13 @@ pub async fn q_contacts_filtered(
 
     let total = contacts.len();
     contacts.truncate(limit);
-    Ok(json!({ "contacts": contacts, "total": total }))
+    let count = contacts.len();
+    Ok(json!({
+        "contacts": contacts,
+        "count": count,
+        "total": total,
+        "has_more": total > count,
+    }))
 }
 
 /// `wx common-groups`: exact wxid membership intersection across `chatroom_member` + optional introducer ranking.
@@ -361,13 +367,11 @@ pub async fn q_common_groups(
     // Resolve target usernames
     let mut target_users: Vec<(String, String)> = Vec::new();
     for c in &chats {
-        let u = resolve_username(c, names)
-            .with_context(|| format!("找不到联系人: {}", c))?;
+        let u = resolve_chat_strict(db, names, c, false).await?;
         target_users.push((u.clone(), names.display(&u)));
     }
     let intro_target = if let Some(ref target) = intro_for {
-        let u = resolve_username(target, names)
-            .with_context(|| format!("找不到联系人: {}", target))?;
+        let u = resolve_chat_strict(db, names, target, false).await?;
         Some((u.clone(), names.display(&u)))
     } else {
         None
@@ -556,10 +560,7 @@ pub async fn q_announcements(
         anyhow::bail!("无法解密 contact/contact.db");
     };
     let filter_uname = match chat.as_deref() {
-        Some(c) => Some(
-            resolve_username(c, names)
-                .with_context(|| format!("找不到群聊: {}", c))?,
-        ),
+        Some(c) => Some(resolve_chat_strict(db, names, c, false).await?),
         None => None,
     };
     let names_map = names.map.clone();
@@ -648,8 +649,7 @@ pub async fn q_context(
     if local_id.is_none() && timestamp.is_none() {
         anyhow::bail!("请提供 --local-id 或 --timestamp");
     }
-    let username =
-        resolve_username(chat, names).with_context(|| format!("找不到联系人: {}", chat))?;
+    let username = resolve_chat_strict(db, names, chat, true).await?;
     let display = names.display(&username);
     let is_group = chat_type_of(&username, names) == "group";
     let (shards, _) = find_msg_shards(db, names, &username, None, None).await?;
@@ -816,7 +816,7 @@ pub async fn q_revoked(
     limit: usize,
 ) -> Result<Value> {
     let target_chats: Vec<String> = if let Some(c) = chat {
-        let u = resolve_username(&c, names).with_context(|| format!("找不到联系人: {}", c))?;
+        let u = resolve_chat_strict(db, names, &c, true).await?;
         vec![u]
     } else {
         let sess = q_sessions(db, names, 60, false, false).await?;
@@ -932,9 +932,8 @@ pub async fn q_batch_history(
     let mut targets: Vec<(String, i64, i64)> = Vec::new(); // (username, unread, last_ts)
     if let Some(chat_list) = chats {
         for c in chat_list {
-            if let Some(u) = resolve_username(&c, names) {
-                targets.push((u, 0, 0));
-            }
+            let u = resolve_chat_strict(db, names, &c, true).await?;
+            targets.push((u, 0, 0));
         }
     } else {
         let sess = q_sessions(db, names, max_chats.saturating_mul(3).clamp(30, 300), false, false).await?;
@@ -1185,7 +1184,11 @@ pub fn extract_structured_extra(type_lo: i64, appmsg_type: Option<i64>, raw: &st
             }))
         }
         Some(19) => {
-            let (items, truncated) = parse_forward_record(raw, 12, 2000);
+            let (items, truncated) = parse_forward_record(
+                raw,
+                super::record::DEFAULT_MAX_DEPTH,
+                super::record::DEFAULT_MAX_ITEMS,
+            );
             if items.is_empty() {
                 None
             } else {
@@ -1193,7 +1196,7 @@ pub fn extract_structured_extra(type_lo: i64, appmsg_type: Option<i64>, raw: &st
                     "kind": "forward",
                     "item_count": items.len(),
                     "truncated": truncated,
-                    "items": items.into_iter().take(20).collect::<Vec<_>>(),
+                    "items": items,
                 }))
             }
         }
@@ -1213,68 +1216,196 @@ pub fn parse_yuan_amount(text: &str) -> Option<f64> {
     }
 }
 
-/// Iterative stack-based `<recorditem>/<dataitem>` parser for merged-forward messages (`appmsg_type == 19`).
-/// Bounded by `max_depth` (default 12) and `max_nodes` (default 2000), returning `(items, truncated)`.
+/// Iterative/DOM fault-tolerant `<recorditem>/<dataitem>` parser for merged-forward messages (`appmsg_type == 19`).
+/// Bounded by `max_depth` and `max_nodes`, returning `(items, truncated)`.
 pub fn parse_forward_record(xml: &str, max_depth: usize, max_nodes: usize) -> (Vec<Value>, bool) {
-    let mut items = Vec::new();
-    let mut truncated = false;
-    let Some(record_body) = extract_xml_tag(xml, "recorditem") else {
-        return (items, false);
-    };
-    // Unescape entity-encoded inner record XML if needed
-    let unescaped = record_body
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&");
+    super::record::parse_forward_record_values(xml, max_depth, max_nodes)
+}
 
-    let mut stack: Vec<(String, usize)> = vec![(unescaped, 0)];
-    let mut visited = 0usize;
-
-    while let Some((chunk, depth)) = stack.pop() {
-        if depth > max_depth {
-            truncated = true;
-            continue;
-        }
-        let mut cursor = 0usize;
-        while let Some(rel_start) = chunk[cursor..].find("<dataitem") {
-            let abs_start = cursor + rel_start;
-            let Some(tag_end_rel) = chunk[abs_start..].find('>') else {
-                break;
-            };
-            let body_start = abs_start + tag_end_rel + 1;
-            let Some(close_rel) = chunk[body_start..].find("</dataitem>") else {
-                break;
-            };
-            let body = &chunk[body_start..body_start + close_rel];
-            cursor = body_start + close_rel + "</dataitem>".len();
-
-            visited += 1;
-            if visited > max_nodes {
-                return (items, true);
-            }
-
-            let sender = extract_xml_tag(body, "sourcename").unwrap_or_default();
-            let time = extract_xml_tag(body, "sourcetime").unwrap_or_default();
-            let desc = extract_xml_tag(body, "datadesc").unwrap_or_default();
-            let title = extract_xml_tag(body, "datatitle").unwrap_or_default();
-            if !desc.is_empty() || !title.is_empty() {
-                items.push(json!({
-                    "depth": depth,
-                    "sender": sender,
-                    "time": time,
-                    "title": title,
-                    "content": if !desc.is_empty() { desc } else { title },
-                }));
-            }
-            if let Some(nested) = extract_xml_tag(body, "recordxml") {
-                stack.push((nested, depth + 1));
-            }
-        }
+/// `wx record`: list or fully expand merged-forward chat records (`appmsg_type == 19`) in a chat.
+pub async fn q_record(
+    db: &DbCache,
+    names: &Names,
+    chat: &str,
+    local_id: Option<i64>,
+    list: bool,
+    limit: usize,
+) -> Result<Value> {
+    let username = resolve_chat_strict(db, names, chat, true).await?;
+    let display = names.display(&username);
+    let is_group = chat_type_of(&username, names) == "group";
+    let (shards, _) = find_msg_shards(db, names, &username, None, None).await?;
+    if shards.is_empty() {
+        anyhow::bail!("找不到 {} 的消息分片", display);
     }
 
-    (items, truncated)
+    let group_nicknames = if is_group {
+        load_group_nicknames(db, &username)
+            .await
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let owner_wxid = infer_owner_wxid(db, names);
+
+    // Candidate row: (create_time, local_id, sender, sender_username, is_self, raw_content)
+    let mut matches: Vec<(i64, i64, String, String, bool, String)> = Vec::new();
+    let scan_limit = if list { limit.max(1) } else { 1 };
+
+    for shard in &shards {
+        let Some((conn, _)) = db.open_query_conn(&shard.rel_key).await? else {
+            continue;
+        };
+        let tname = shard.table.clone();
+        let uname = username.clone();
+        let owner2 = owner_wxid.clone();
+        let names_map = names.map.clone();
+        let gnick = group_nicknames.clone();
+        let want_id = local_id;
+        let per_shard_cap = if list { scan_limit.saturating_mul(2) } else { 1 };
+
+        let part: Vec<(i64, i64, String, String, bool, String)> =
+            tokio::task::spawn_blocking(move || {
+                let id2u = load_id2u(&conn);
+                let mut found = Vec::new();
+                let sql = if want_id.is_some() {
+                    format!(
+                        "SELECT local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content
+                         FROM [{}] WHERE local_id = ?1 ORDER BY create_time DESC LIMIT 5",
+                        tname
+                    )
+                } else {
+                    format!(
+                        "SELECT local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content
+                         FROM [{}] WHERE (local_type & 4294967295) = 49 ORDER BY create_time DESC, local_id DESC",
+                        tname
+                    )
+                };
+                let Ok(mut stmt) = conn.prepare(&sql) else {
+                    return found;
+                };
+                let mapper = |r: &rusqlite::Row<'_>| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3).unwrap_or(0),
+                        get_content_bytes(r, 4),
+                        r.get::<_, i64>(5).unwrap_or(0),
+                    ))
+                };
+                let rows_res = if let Some(lid) = want_id {
+                    stmt.query_map([lid], mapper)
+                } else {
+                    stmt.query_map([], mapper)
+                };
+                let Ok(rows) = rows_res else {
+                    return found;
+                };
+                for row in rows.flatten() {
+                    let (lid, ltype, ts, rsid, bytes, ct) = row;
+                    if type_code(ltype) != 49 {
+                        continue;
+                    }
+                    let raw = decompress_message(&bytes, ct);
+                    if appmsg_type_code(&raw) != Some(19) {
+                        continue;
+                    }
+                    let (resolved_sender_uname, is_self) =
+                        resolve_message_sender(rsid, &raw, is_group, &uname, &owner2, &id2u);
+                    let sender =
+                        sender_label(rsid, &raw, is_group, &uname, &id2u, &names_map, &gnick);
+                    found.push((ts, lid, sender, resolved_sender_uname, is_self, raw));
+                    if found.len() >= per_shard_cap {
+                        break;
+                    }
+                }
+                found
+            })
+            .await
+            .unwrap_or_default();
+
+        matches.extend(part);
+    }
+
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    matches.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+
+    if list {
+        matches.truncate(limit.max(1));
+        let records: Vec<Value> = matches
+            .into_iter()
+            .map(|(ts, lid, sender, sender_uname, is_self, raw)| {
+                let parsed = super::record::parse_record_appmsg(&raw);
+                let title = parsed
+                    .as_ref()
+                    .map(|p| p.title.clone())
+                    .unwrap_or_default();
+                let item_count = parsed.as_ref().map(|p| p.item_count).unwrap_or(0);
+                let file_count = parsed.as_ref().map(|p| p.file_count()).unwrap_or(0);
+                let image_count = parsed.as_ref().map(|p| p.image_count()).unwrap_or(0);
+                let mut item = json!({
+                    "local_id": lid,
+                    "timestamp": ts,
+                    "time": fmt_time(ts, "%Y-%m-%d %H:%M"),
+                    "sender": sender,
+                    "is_self": is_self,
+                    "title": title,
+                    "item_count": item_count,
+                    "file_count": file_count,
+                    "image_count": image_count,
+                });
+                if !sender_uname.is_empty() {
+                    item["sender_username"] = Value::String(sender_uname);
+                }
+                item
+            })
+            .collect();
+        return Ok(json!({
+            "chat": display,
+            "username": username,
+            "count": records.len(),
+            "records": records,
+        }));
+    }
+
+    let Some((ts, lid, sender, sender_uname, is_self, raw)) = matches.into_iter().next() else {
+        match local_id {
+            Some(id) => anyhow::bail!("在 '{}' 中找不到 local_id={} 的合并转发聊天记录", display, id),
+            None => anyhow::bail!("在 '{}' 中未找到合并转发聊天记录", display),
+        }
+    };
+
+    let time_str = fmt_time(ts, "%Y-%m-%d %H:%M");
+    let parsed = super::record::parse_record_appmsg(&raw).unwrap_or(super::record::ParsedRecord {
+        title: String::new(),
+        desc: String::new(),
+        item_count: 0,
+        truncated: false,
+        items: Vec::new(),
+    });
+
+    let mut out = json!({
+        "chat": display,
+        "username": username,
+        "local_id": lid,
+        "timestamp": ts,
+        "time": time_str,
+        "sender": sender,
+        "is_self": is_self,
+        "title": parsed.title,
+        "desc": parsed.desc,
+        "item_count": parsed.item_count,
+        "file_count": parsed.file_count(),
+        "image_count": parsed.image_count(),
+        "truncated": parsed.truncated,
+        "items": parsed.items,
+    });
+    if !sender_uname.is_empty() {
+        out["sender_username"] = Value::String(sender_uname);
+    }
+    Ok(out)
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {

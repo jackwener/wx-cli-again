@@ -60,7 +60,7 @@ wx storage summary --top 20
 | 分类 | 核心命令 | 说明 |
 |------|----------|------|
 | 会话与消息 | `sessions` `unread` `new-messages` `timeline` `watch` | 最近会话、按类型过滤未读、增量新消息、全局时间线与 JSONL 实时流 |
-| 历史与检索 | `history` `context` `revoked` `search` `index` | 游标翻页历史、前后上下文、撤回审计、全库搜索与 CJK FTS5 索引 |
+| 历史与检索 | `history` `context` `record` `revoked` `search` `index` | 游标翻页历史、前后上下文、合并转发全展开、撤回审计、全库搜索与 CJK FTS5 索引 |
 | 情报与关系 | `digest` `links` `relations` `extras` `stats` `report` `style` | 群聊分线程简报、承诺跟进、链接雷达、冷热关系、转账/文件/小程序、单会话统计与热力图 |
 | 联系人与群组 | `contacts` `labels` `members` `common-groups` `announcements` | 联系人/标签筛选、群成员名片、共同群交集/引荐与群公告 |
 | 公众号与知识库 | `biz-articles` `articles` `kb` | 公众号多源汇总/抓正文/日报，双命名空间 Obsidian Vault、体检与 Topic 追踪 |
@@ -88,6 +88,8 @@ curl -fsSL https://raw.githubusercontent.com/jackwener/wx-cli-again/main/install
 ```powershell
 irm https://raw.githubusercontent.com/jackwener/wx-cli-again/main/install.ps1 | iex
 ```
+
+> **Windows 沙箱提示**：若通过 AI Agent 在沙箱工作区直接下载 `wx.exe`，文件可能继承 `Low Mandatory Level` 标签导致普通权限无法写入 `~/.wx-cli`。优先使用上方 `install.ps1` 安装到 `%LOCALAPPDATA%\wx-cli`，或手动解除标签：`icacls wx.exe /setintegritylevel Medium`。
 
 GitHub Release 手动下载、从源码构建与升级方式见 [部署与初始化指南](docs/deployment.md#安装与升级)。
 
@@ -142,7 +144,7 @@ wx (CLI / MCP Server) ──Unix socket / Named Pipe──▶ wx-daemon (后台�
         └─ 媒体引擎 (attachment / emoji / media)            └─ 联系人与分片元数据缓存
 ```
 
-微信 4.x 使用 SQLCipher 4（AES-256-CBC + HMAC-SHA512，每个分片独立 32-byte raw key）加密本地数据库。`wx init` 一次性提取密钥写入 `~/.wx-cli/all_keys.json` 后，`wx-daemon` 优先以在线 SQLCipher 只读打开加密库，仅在必要时回退按 mtime/WAL 增量缓存。目录结构、分片密钥补齐与 daemon 管理见 [部署与初始化指南](docs/deployment.md)。
+微信 4.x 使用 SQLCipher 4（AES-256-CBC + HMAC-SHA512，每个分片独立 32-byte raw key）加密本地数据库。**仅有一次性 `wx init` / `wx key extract` 会从微信进程读取密钥**；密钥落盘至 `~/.wx-cli/all_keys.json` 后，所有查询与 `wx-daemon` 均严格零风险、纯只读运行（不附加进程、不写微信库、优先在线 SQLCipher 只读打开，必要时回退按 mtime/WAL 增量缓存）。目录结构、分片密钥补齐与 daemon 管理见 [部署与初始化指南](docs/deployment.md)。
 
 ---
 

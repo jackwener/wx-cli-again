@@ -39,6 +39,8 @@ curl -fsSL https://raw.githubusercontent.com/jackwener/wx-cli-again/main/install
 irm https://raw.githubusercontent.com/jackwener/wx-cli-again/main/install.ps1 | iex
 ```
 
+> **Windows 沙箱提示**：若通过 AI Agent 在沙箱工作区直接下载 `wx.exe`，可执行文件可能继承 `Low Mandatory Level` 完整性标签，导致普通权限运行时无法写入 `~/.wx-cli`（`os error 5`）。优先使用 `install.ps1` 安装到 `%LOCALAPPDATA%\wx-cli`，或手动解除标签：`icacls wx.exe /setintegritylevel Medium`。
+
 ### 方式二：GitHub Release 预编译包
 
 从 [Releases](https://github.com/jackwener/wx-cli-again/releases) 下载对应平台二进制：
@@ -160,22 +162,26 @@ wx init
 
 ```bash
 wx --version
-wx doctor            # 环境、配置、密钥与分片完整性检查（支持 --fix / --json）
+wx doctor            # 环境、配置、分片覆盖与全库纯只读 Page-1 HMAC 校验（有阻断项返回非 0；支持 --fix / --json）
 wx sessions          # 验证查询；首次调用会自动拉起 wx-daemon
 ```
 
-若 `wx doctor` 提示缺少关键分片，或查询返回的 `meta.unknown_shards` 非空（例如微信新切出 `message_N.db`）：
+若 `wx doctor` 提示缺少关键分片或某库密钥 HMAC 失效（如微信重建换 salt），或查询返回的 `meta.unknown_shards` 非空：
 
-1. **优先尝试离线复用**（无需 `sudo`，无需启动微信）：
+1. **优先尝试离线复用**（无需提权，无需启动微信）：
 
 ```bash
 wx key reuse-local
 ```
 
-2. **未命中时加长 hook 重新提取**（等待期间在微信中点开对应聊天、向上滚动历史，触发冷分片加载）：
+2. **未命中时按平台重新提取密钥**（等待期间在微信中点开对应聊天、向上滚动历史，触发冷分片加载）：
 
 ```bash
+# macOS（本机 GUI Terminal）/ Linux
 sudo wx key extract --hook-seconds 90
+
+# Windows（管理员 PowerShell）
+wx key extract
 ```
 
 > 不要反复执行 `wx init --force` 补分片；`wx key extract` 会保留现有有效密钥并与新结果合并。

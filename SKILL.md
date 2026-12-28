@@ -17,7 +17,7 @@ wx key list --json
 ```
 
 - **未安装或未初始化**（找不到 `wx`、`config.json` 或 `all_keys.json`）：停止查询，引导用户按 [docs/deployment.md](docs/deployment.md)（独立安装技能时见 `https://github.com/jackwener/wx-cli-again/blob/main/docs/deployment.md`）完成安装与一次性 `wx init`。不要自行执行 `codesign` 重签 `WeChat.app`，也不要编造安装或提权脚本。
-- **运行中发现缺失分片**（`meta.status == "possibly_stale_unknown_shards"` 或 `meta.unknown_shards` 非空）：先执行离线复用 `wx key reuse-local --json`（无需 `sudo`、不触碰微信）。若仍缺分片，提示用户在本机 GUI Terminal 运行 `sudo wx key extract --hook-seconds 90` 并在等待期间点开相关聊天。不要反复调用 `wx init --force`。
+- **运行中发现缺失分片或密钥失效**（`meta.status == "possibly_stale_unknown_shards"`、`meta.unknown_shards` 非空或 `wx doctor` 返回非 0）：先执行离线复用 `wx key reuse-local --json`（无需提权、不触碰微信）。若仍缺分片，提示用户按平台重新提取密钥（macOS/Linux 本机终端运行 `sudo wx key extract --hook-seconds 90` 并在等待期间点开相关聊天；Windows 在管理员 PowerShell 运行 `wx key extract`）。不要反复调用 `wx init --force`。
 - **daemon 无响应**：执行 `wx daemon stop`，下一次查询会自动拉起。
 
 ---
@@ -43,8 +43,8 @@ wx key list --json
 | `official_account` | 公众号 / 服务号 / 系统通知 | `gh_*`、`biz_*`、`mphelper`、`qqsafe`、`@opencustomerservicemsg` |
 | `folded` | 折叠订阅号 / 折叠群聊入口 | `brandsessionholder`、`@placeholder_foldgroup` |
 
-- **群聊发送者身份**：`sender`、`last_sender` 与 `stats.top_senders` 优先展示群昵称，缺失时回退备注 > 昵称 > wxid。群上下文还会附带 `sender_username`、`sender_contact_display`、`sender_group_nickname`（解析不到时省略该字段）；区分同名成员或做统计时用 `sender_username`，不要解析展示字符串。
-- **引用与消息类型**：引用消息（appmsg `type=57`）会展开为 `[引用] 当前回复` + `↳ 发送者: 被引用内容`；合并转发递归展开。`--type` 接受 `text|image|voice|video|card|sticker|location|link|file|appmsg|call|system|revoke` 或数字 code（`search --type link` 也会匹配引用原文）。
+- **发送者身份**：`sender`、`last_sender` 与 `stats.top_senders` 优先展示群昵称，缺失时回退备注 > 昵称 > wxid。`history` / `search` / `record` 在私聊和群聊均输出稳定 `sender_username` 与 `is_self`（群聊另附 `sender_contact_display`、`sender_group_nickname`，解析不到时省略）；区分同名成员或做跨时间归并时请用 `sender_username` / `is_self`，不要解析展示字符串。
+- **引用与消息类型**：引用消息（appmsg `type=57`）会展开为 `[引用] 当前回复` + `↳ 发送者: 被引用内容`；合并转发（`type=19`）支持容错完整展开，长合集可用 `wx record <CHAT>` 单独列出或导出。`--type` 接受 `text|image|voice|video|card|sticker|location|link|file|appmsg|call|system|revoke` 或数字 code（`search --type link` 也会匹配引用原文）。
 - **副作用边界**：绝大多数命令只读本地数据；以下两类有外部或文件系统副作用，执行前须明确边界：
   - `wx storage clean-apply <plan_id> --yes` / `clean-gc <batch_id> --force` 会移动或删除非数据库缓存文件——必须先运行只读 `wx storage clean-plan` 展示范围和大小，经用户确认后再执行。
   - `wx articles fetch` 与 `wx articles digest --fetch` 会发起联网请求（仅允许 `mp.weixin.qq.com` 白名单域名）。
@@ -70,6 +70,7 @@ wx watch --jsonl                                 # 实时监听新消息（逐�
 ```bash
 wx history "张三" --since 7d -n 200              # 聊天记录（长历史用 --after 游标翻页）
 wx context "AI群" --local-id 12345               # 目标消息前后窗口（也支持 --timestamp）
+wx record "AI群" --list                          # 列出合并转发聊天记录合集（不带 --list 则完整展开最新一条，支持 --local-id / -f markdown|txt|json|yaml / -o）
 wx revoked --since 7d                            # 审计撤回消息（可加 --chat）
 
 # 多次检索或 1–2 字中文/符号查询，先建本地 CJK FTS5 索引再 --fast 毫秒级检索
@@ -131,7 +132,7 @@ wx favorites --type article --query "关键词"     # 微信收藏（text/image/
 
 ### 7. 附件、媒体、表情包与存储管理
 
-聊天附件分两步提取——先拿不透明 `attachment_id`，再解密落盘（图片支持 legacy XOR、V1 fixed-AES、V2 AES+XOR；Linux 暂不支持 V2 图片）：
+聊天附件分两步提取——先拿不透明 `attachment_id`，再解密落盘（图片支持 legacy XOR、V1 fixed-AES、V2 AES+XOR，三端均支持自动推导或读取 V2 图片密钥）：
 
 ```bash
 wx attachments "AI群" --kind all --since 7d -n 100   # kind: image/video/file/voice/all

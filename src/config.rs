@@ -2,11 +2,23 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// 产品统一推荐：补齐/重提数据库密钥。
+/// 所有用户可见错误/警告应指向此命令，避免 `init --force` 与 `key extract` 分叉。
+#[cfg(target_os = "windows")]
+pub const RECOMMENDED_KEY_EXTRACT: &str = "wx key extract";
+
 /// 产品统一推荐：补齐/重提数据库密钥（含冷分片 hook）。
 /// 所有用户可见错误/警告应指向此命令，避免 `init --force` 与 `key extract` 分叉。
+#[cfg(not(target_os = "windows"))]
 pub const RECOMMENDED_KEY_EXTRACT: &str = "sudo wx key extract --hook-seconds 90";
 
+/// 带平台操作说明的完整提示（一行或多行均可嵌入）。
+#[cfg(target_os = "windows")]
+pub const RECOMMENDED_KEY_EXTRACT_HINT: &str =
+    "wx key extract（请在管理员 PowerShell 中运行，并保持微信已登录且打开相关聊天）";
+
 /// 带冷分片操作说明的完整提示（一行或多行均可嵌入）。
+#[cfg(not(target_os = "windows"))]
 pub const RECOMMENDED_KEY_EXTRACT_HINT: &str =
     "sudo wx key extract --hook-seconds 90（等待期间在微信中打开相关聊天以捕获冷分片密钥）";
 
@@ -16,12 +28,22 @@ mod recommended_cmd_tests {
 
     #[test]
     fn recommended_key_extract_is_key_cmd_with_hook() {
-        assert!(RECOMMENDED_KEY_EXTRACT.starts_with("sudo wx key extract"));
-        assert!(RECOMMENDED_KEY_EXTRACT.contains("--hook-seconds"));
-        assert!(!RECOMMENDED_KEY_EXTRACT.contains("init --force"));
-        assert!(RECOMMENDED_KEY_EXTRACT_HINT.contains(RECOMMENDED_KEY_EXTRACT)
-            || RECOMMENDED_KEY_EXTRACT_HINT.starts_with("sudo wx key extract"));
-        assert!(!RECOMMENDED_KEY_EXTRACT_HINT.contains("init --force"));
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(RECOMMENDED_KEY_EXTRACT, "wx key extract");
+            assert!(!RECOMMENDED_KEY_EXTRACT.contains("sudo"));
+            assert!(!RECOMMENDED_KEY_EXTRACT.contains("--hook-seconds"));
+            assert!(RECOMMENDED_KEY_EXTRACT_HINT.contains(RECOMMENDED_KEY_EXTRACT));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(RECOMMENDED_KEY_EXTRACT.starts_with("sudo wx key extract"));
+            assert!(RECOMMENDED_KEY_EXTRACT.contains("--hook-seconds"));
+            assert!(!RECOMMENDED_KEY_EXTRACT.contains("init --force"));
+            assert!(RECOMMENDED_KEY_EXTRACT_HINT.contains(RECOMMENDED_KEY_EXTRACT)
+                || RECOMMENDED_KEY_EXTRACT_HINT.starts_with("sudo wx key extract"));
+            assert!(!RECOMMENDED_KEY_EXTRACT_HINT.contains("init --force"));
+        }
     }
 }
 
@@ -188,6 +210,22 @@ pub fn sock_path() -> PathBuf {
     cli_dir().join("daemon.sock")
 }
 
+/// Windows Named Pipe 相对名（按当前用户名哈希隔离，避免多用户互相抢占）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_pipe_name() -> String {
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if user.is_empty() {
+        "wx-cli-daemon".to_string()
+    } else {
+        let digest = format!("{:x}", md5::compute(user.as_bytes()));
+        format!("wx-cli-daemon-{}", &digest[..8])
+    }
+}
+
 pub fn pid_path() -> PathBuf {
     cli_dir().join("daemon.pid")
 }
@@ -219,7 +257,10 @@ fn default_db_dir() -> PathBuf {
     }
     #[cfg(target_os = "windows")]
     {
-        PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("Tencent/xwechat")
+        known_documents_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
+            .unwrap_or_default()
+            .join("xwechat_files")
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -306,15 +347,20 @@ fn detect_db_dir_impl() -> Option<PathBuf> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-/// 递归查找 db_storage 目录下所有 .db 文件的最新 mtime
+/// 递归查找 db_storage 目录下所有 `.db` / `.db-wal` 文件的最新 mtime
 fn latest_db_mtime(dir: &Path) -> Option<std::time::SystemTime> {
     let mut latest = None;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
+            let is_db_or_wal = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|name| name.ends_with(".db") || name.ends_with(".db-wal"))
+                .unwrap_or(false);
             let mtime = if path.is_dir() {
                 latest_db_mtime(&path).unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-            } else if path.extension().and_then(|s| s.to_str()) == Some("db") {
+            } else if is_db_or_wal {
                 entry
                     .metadata()
                     .and_then(|m| m.modified())
@@ -330,27 +376,31 @@ fn latest_db_mtime(dir: &Path) -> Option<std::time::SystemTime> {
 
 #[cfg(target_os = "windows")]
 fn detect_db_dir_impl() -> Option<PathBuf> {
-    let appdata = std::env::var("APPDATA").ok()?;
-    let config_dir = PathBuf::from(&appdata).join("Tencent/xwechat/config");
-    if !config_dir.exists() {
-        return None;
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&config_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().map(|e| e == "ini").unwrap_or(false) {
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    let Some(data_root) = resolve_windows_data_root(content.trim()) else {
-                        continue;
-                    };
-                    if data_root.is_dir() {
-                        let pattern = data_root.join("xwechat_files");
-                        if let Ok(entries2) = std::fs::read_dir(&pattern) {
-                            for entry2 in entries2.flatten() {
-                                let storage = entry2.path().join("db_storage");
-                                if storage.is_dir() {
-                                    candidates.push(storage);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && p.is_dir() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+
+    // 1) 主路径：%APPDATA%\Tencent\xwechat\config\*.ini（兼容 UTF-16 BOM / UTF-8 / GBK-ACP）
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let config_dir = PathBuf::from(&appdata).join("Tencent").join("xwechat").join("config");
+        if let Ok(entries) = std::fs::read_dir(&config_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("ini"))
+                    .unwrap_or(false)
+                {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        for text in decode_windows_ini_candidates(&bytes) {
+                            if let Some(data_root) = resolve_windows_data_root(text.trim()) {
+                                if data_root.is_dir() {
+                                    push_root(data_root);
+                                    break;
                                 }
                             }
                         }
@@ -359,33 +409,175 @@ fn detect_db_dir_impl() -> Option<PathBuf> {
             }
         }
     }
+
+    // 2) 回退：注册表 FileSavePath（HKCU\Software\Tencent\Weixin / WeChat）
+    for subkey in [r"Software\Tencent\Weixin", r"Software\Tencent\WeChat"] {
+        if let Some(raw) = read_hkcu_reg_sz(subkey, "FileSavePath") {
+            if let Some(data_root) = resolve_windows_data_root(raw.trim()) {
+                push_root(data_root);
+            }
+        }
+    }
+
+    // 3) 回退：标准 Documents（含 OneDrive 重定向）及常见目录
+    if let Some(docs) = known_documents_dir() {
+        push_root(docs);
+    }
+    if let Some(home) = dirs::home_dir() {
+        push_root(home.join("Documents"));
+        push_root(home.join("OneDrive").join("Documents"));
+        push_root(home.join("OneDrive").join("文档"));
+        push_root(home);
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for data_root in roots {
+        let xwechat_dir = if data_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("xwechat_files"))
+            .unwrap_or(false)
+        {
+            data_root
+        } else {
+            data_root.join("xwechat_files")
+        };
+        if let Ok(entries2) = std::fs::read_dir(&xwechat_dir) {
+            for entry2 in entries2.flatten() {
+                let storage = entry2.path().join("db_storage");
+                if storage.is_dir() && !candidates.contains(&storage) {
+                    candidates.push(storage);
+                }
+            }
+        }
+    }
     candidates.sort_by_key(|p| latest_db_mtime(p).unwrap_or(std::time::SystemTime::UNIX_EPOCH));
     candidates.into_iter().next_back()
+}
+
+/// 将 Windows `.ini` 原始字节按 UTF-16 BOM → UTF-8 → 系统 ACP（GBK）依次解码。
+#[cfg(target_os = "windows")]
+fn decode_windows_ini_candidates(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let s = String::from_utf16_lossy(&units)
+            .trim_matches('\0')
+            .trim()
+            .to_string();
+        if !s.is_empty() {
+            out.push(s);
+        }
+        return out;
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        let s = String::from_utf16_lossy(&units)
+            .trim_matches('\0')
+            .trim()
+            .to_string();
+        if !s.is_empty() {
+            out.push(s);
+        }
+        return out;
+    }
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(s) = std::str::from_utf8(trimmed) {
+        let cleaned = s.trim_matches('\0').trim().to_string();
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+    }
+    if let Some(acp) = decode_windows_acp(trimmed) {
+        let cleaned = acp.trim_matches('\0').trim().to_string();
+        if !cleaned.is_empty() && !out.contains(&cleaned) {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn decode_windows_acp(bytes: &[u8]) -> Option<String> {
+    use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+    if bytes.is_empty() {
+        return None;
+    }
+    unsafe {
+        let needed = MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None);
+        if needed <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(
+            CP_ACP,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide),
+        );
+        if written <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&wide[..written as usize]))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_hkcu_reg_sz(subkey: &str, value_name: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    let value_w: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 2048];
+    let mut cb = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR(value_w.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut cb),
+        )
+    };
+    if status != ERROR_SUCCESS || cb < 2 {
+        return None;
+    }
+    let units = (cb as usize) / 2;
+    let text = String::from_utf16_lossy(&buf[..units]);
+    let cleaned = text.trim_end_matches('\0').trim().trim_matches('"').to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 /// Resolve the data-root path that Weixin writes to its `*.ini` file under
 /// `%APPDATA%\Tencent\xwechat\config\`.
 ///
 /// Observed forms in the wild:
-///   - A plain absolute path, e.g. `D:\WeChatFiles`.
-///   - The literal token `MyDocument:` (sometimes with a trailing slash),
-///     which is not a real filesystem path. Empirically this denotes
-///     "the current user's Documents folder"; users who relocated
-///     Documents to e.g. `D:\Documents` saw auto-detect fail silently
-///     because `PathBuf::from("MyDocument:").is_dir()` is false.
-///
-/// We accept either form. For the `MyDocument:` token we resolve via
-/// `SHGetKnownFolderPath(FOLDERID_Documents)`, which respects the standard
-/// shell-folder redirect at
-/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders\Personal`.
+///   - A plain absolute path, e.g. `D:\WeChatFiles` or `D:\微信`.
+///   - The literal token `MyDocument`, `MyDocument:`, `MyDocument:5`, or
+///     `MyDocument:32773` (CSIDL_PERSONAL / CSIDL_FLAG_CREATE, sometimes with a
+///     trailing slash).
 #[cfg(target_os = "windows")]
 fn resolve_windows_data_root(content: &str) -> Option<PathBuf> {
     let trimmed = content.trim();
-    // Strip an optional trailing slash so `MyDocument:\` and `MyDocument:/` also match.
-    let stripped = trimmed
-        .strip_suffix(['\\', '/'])
-        .unwrap_or(trimmed);
-    if stripped.eq_ignore_ascii_case("MyDocument:") {
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.strip_suffix(['\\', '/']).unwrap_or(trimmed);
+    if stripped.eq_ignore_ascii_case("MyDocument")
+        || stripped.eq_ignore_ascii_case("MyDocument:")
+        || stripped.eq_ignore_ascii_case("MyDocument:5")
+        || stripped.eq_ignore_ascii_case("MyDocument:32773")
+    {
         return known_documents_dir();
     }
     Some(PathBuf::from(trimmed))

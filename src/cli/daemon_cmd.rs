@@ -12,18 +12,25 @@ pub fn cmd_daemon(cmd: DaemonCommands) -> Result<()> {
 }
 
 fn cmd_status() -> Result<()> {
-    if transport::is_alive() {
-        let pid_path = config::pid_path();
-        let pid = std::fs::read_to_string(&pid_path)
-            .map(|s| {
-                serde_json::from_str::<serde_json::Value>(&s)
-                    .ok()
-                    .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
-                    .map(|pid| pid.to_string())
-                    .unwrap_or_else(|| s.trim().to_string())
+    if let Some(info) = transport::ping_info() {
+        let pid_text = info
+            .pid
+            .map(|p| p.to_string())
+            .or_else(|| {
+                let pid_path = config::pid_path();
+                std::fs::read_to_string(&pid_path).ok().map(|s| {
+                    serde_json::from_str::<serde_json::Value>(&s)
+                        .ok()
+                        .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+                        .map(|pid| pid.to_string())
+                        .unwrap_or_else(|| s.trim().to_string())
+                })
             })
-            .unwrap_or_else(|_| "?".into());
-        println!("wx-daemon 运行中 (PID {})", pid);
+            .unwrap_or_else(|| "?".into());
+        match info.contacts {
+            Some(c) => println!("wx-daemon 运行中 (PID {}, 联系人 {} 个)", pid_text, c),
+            None => println!("wx-daemon 运行中 (PID {})", pid_text),
+        }
     } else {
         println!("wx-daemon 未运行");
     }
