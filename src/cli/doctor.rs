@@ -354,6 +354,14 @@ fn run_checks() -> Vec<Check> {
             });
         }
 
+        // 全库密钥只读 Page-1 HMAC 校验（零副作用：绝不触碰活跃 -wal，
+        // 揪出微信重建换 salt 导致的单库旧密钥失效）
+        if !known.is_empty() {
+            if let Some(check) = check_all_keys_hmac(&c.db_dir, &known) {
+                out.push(check);
+            }
+        }
+
         // FTS key（非阻断：缺失时 search 自动回退全库扫描）
         let fts = read_key_for(&c.keys_file, "message/message_fts.db");
         out.push(Check {
@@ -496,4 +504,342 @@ fn read_key_for(keys_path: &Path, rel: &str) -> Option<String> {
         .get("enc_key")
         .and_then(|e| e.as_str())
         .map(|s| s.to_string())
+}
+
+/// 对 `all_keys.json` 中所有在盘加密数据库执行零副作用 Page-1 HMAC-SHA512 校验。
+///
+/// - 跳过已从磁盘删除的文件、小于单页（4096B）的空占位文件，以及明文 SQLite 库；
+/// - 任一核心库（`scanner::is_critical_missing_db`）失效时设为阻断（`blocking: true`）；
+/// - 仅旁路/附件库（如 `message/message_resource.db`）失效时设为警告（`blocking: false`），
+///   同时点名失效库与修复建议，避免静默掩盖单库重建换 salt 后的旧密钥。
+fn check_all_keys_hmac(db_dir: &Path, known: &[KeyEntry]) -> Option<Check> {
+    const PAGE_SZ: u64 = 4096;
+
+    let mut seen = std::collections::HashSet::with_capacity(known.len());
+    let mut checked = 0usize;
+    let mut failed: Vec<scanner::MissingDb> = Vec::new();
+
+    for entry in known {
+        let rel = entry.db_name.replace('\\', "/");
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        let db_path = db_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let Ok(meta) = std::fs::metadata(&db_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() < PAGE_SZ {
+            continue;
+        }
+        if crate::crypto::sqlcipher::is_plaintext_sqlite(&db_path) {
+            continue;
+        }
+
+        checked += 1;
+        let valid = scanner::decode_key_hex_pub(&entry.enc_key)
+            .map(|key_bytes| crate::crypto::validate_raw_key_for_db(&db_path, &key_bytes))
+            .unwrap_or(false);
+        if !valid {
+            failed.push(scanner::MissingDb {
+                rel,
+                size: meta.len(),
+            });
+        }
+    }
+
+    if checked == 0 {
+        return None;
+    }
+
+    if failed.is_empty() {
+        return Some(Check {
+            name: "全库密钥 HMAC 校验".into(),
+            ok: true,
+            blocking: false,
+            detail: format!("{checked}/{checked} 个在盘加密库通过（纯只读 Page-1 校验）"),
+            fix: None,
+        });
+    }
+
+    failed.sort_by(|a, b| {
+        scanner::missing_db_rank(&a.rel)
+            .cmp(&scanner::missing_db_rank(&b.rel))
+            .then_with(|| b.size.cmp(&a.size))
+            .then_with(|| a.rel.cmp(&b.rel))
+    });
+
+    let has_critical = failed
+        .iter()
+        .any(|m| scanner::is_critical_missing_db(&m.rel));
+    let preview = format_missing_preview(&failed, 6);
+    Some(Check {
+        name: "全库密钥 HMAC 校验".into(),
+        ok: false,
+        blocking: has_critical,
+        detail: format!(
+            "{}/{} 个失效（数据库可能已重建换 salt）：{}",
+            failed.len(),
+            checked,
+            preview
+        ),
+        fix: Some(format!(
+            "重新提取失效库的最新密钥并重启 daemon 刷新缓存：\n  {}\n  wx daemon stop",
+            config::RECOMMENDED_KEY_EXTRACT
+        )),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha512;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    type HmacSha512 = Hmac<Sha512>;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "wx-doctor-hmac-{}-{}-{}",
+            label,
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// 构造一个可通过 SQLCipher 4 Page-1 HMAC-SHA512 校验的 4096 字节合成页。
+    fn make_sqlcipher_page1(enc_key: &[u8; 32], salt: &[u8; 16]) -> Vec<u8> {
+        const PAGE_SZ: usize = 4096;
+        const SALT_SZ: usize = 16;
+        const IV_SZ: usize = 16;
+        const RESERVE_SZ: usize = 80;
+
+        let mut page = vec![0xA5u8; PAGE_SZ];
+        page[..SALT_SZ].copy_from_slice(salt);
+        let content_end = PAGE_SZ - RESERVE_SZ;
+        let iv = [0x11u8; IV_SZ];
+        page[content_end..content_end + IV_SZ].copy_from_slice(&iv);
+
+        let mac_key = crate::crypto::derive_mac_key(enc_key, salt);
+        let mut mac = HmacSha512::new_from_slice(&mac_key).unwrap();
+        mac.update(&page[SALT_SZ..content_end]);
+        mac.update(&iv);
+        mac.update(&1u32.to_le_bytes());
+        let tag = mac.finalize().into_bytes();
+        page[content_end + IV_SZ..].copy_from_slice(&tag);
+        page
+    }
+
+    fn write_db(root: &Path, rel: &str, bytes: &[u8]) {
+        let p = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    fn key_entry(rel: &str, key: &[u8; 32]) -> KeyEntry {
+        KeyEntry {
+            db_name: rel.to_string(),
+            enc_key: hex_encode(key),
+            salt: String::new(),
+        }
+    }
+
+    #[test]
+    fn all_keys_hmac_passes_when_all_encrypted_dbs_match() {
+        let dir = temp_test_dir("pass");
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        write_db(
+            &dir,
+            "session/session.db",
+            &make_sqlcipher_page1(&k1, &[0x01; 16]),
+        );
+        write_db(
+            &dir,
+            "message/message_resource.db",
+            &make_sqlcipher_page1(&k2, &[0x02; 16]),
+        );
+
+        let known = vec![
+            key_entry("session/session.db", &k1),
+            key_entry("message/message_resource.db", &k2),
+        ];
+        let check = check_all_keys_hmac(&dir, &known).expect("expected check");
+        assert!(check.ok);
+        assert!(!check.blocking);
+        assert!(check.detail.contains("2/2"), "detail={}", check.detail);
+        assert!(check.fix.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_keys_hmac_warns_when_non_critical_db_key_is_stale() {
+        let dir = temp_test_dir("warn-noncritical");
+        let k_sess = [0x11u8; 32];
+        let k_res_old = [0x22u8; 32];
+        let k_res_new = [0x33u8; 32];
+
+        write_db(
+            &dir,
+            "session/session.db",
+            &make_sqlcipher_page1(&k_sess, &[0x01; 16]),
+        );
+        // 模拟 message_resource.db 被微信重建换新 salt/key，但 all_keys.json 仍是旧 key
+        write_db(
+            &dir,
+            "message/message_resource.db",
+            &make_sqlcipher_page1(&k_res_new, &[0x09; 16]),
+        );
+
+        let known = vec![
+            key_entry("session/session.db", &k_sess),
+            key_entry("message/message_resource.db", &k_res_old),
+        ];
+        let check = check_all_keys_hmac(&dir, &known).expect("expected check");
+        assert!(!check.ok);
+        assert!(!check.blocking, "non-critical stale DB should be warn only");
+        assert!(check.detail.contains("1/2"), "detail={}", check.detail);
+        assert!(
+            check.detail.contains("message/message_resource.db"),
+            "detail={}",
+            check.detail
+        );
+        assert!(check
+            .fix
+            .as_deref()
+            .unwrap_or_default()
+            .contains("wx daemon stop"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_keys_hmac_blocks_when_critical_db_key_is_stale() {
+        let dir = temp_test_dir("block-critical");
+        let k_sess = [0x11u8; 32];
+        let k_msg_old = [0x44u8; 32];
+        let k_msg_new = [0x55u8; 32];
+
+        write_db(
+            &dir,
+            "session/session.db",
+            &make_sqlcipher_page1(&k_sess, &[0x01; 16]),
+        );
+        write_db(
+            &dir,
+            "message/message_1.db",
+            &make_sqlcipher_page1(&k_msg_new, &[0x08; 16]),
+        );
+
+        let known = vec![
+            key_entry("session/session.db", &k_sess),
+            key_entry("message/message_1.db", &k_msg_old),
+        ];
+        let check = check_all_keys_hmac(&dir, &known).expect("expected check");
+        assert!(!check.ok);
+        assert!(check.blocking, "critical stale DB must block");
+        assert!(
+            check.detail.contains("message/message_1.db"),
+            "detail={}",
+            check.detail
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_keys_hmac_skips_missing_plaintext_and_tiny_files() {
+        let dir = temp_test_dir("skip-special");
+        let k_valid = [0x11u8; 32];
+        let k_dummy = [0x99u8; 32];
+
+        write_db(
+            &dir,
+            "session/session.db",
+            &make_sqlcipher_page1(&k_valid, &[0x01; 16]),
+        );
+
+        let mut plain = vec![0u8; 4096];
+        plain[..16].copy_from_slice(b"SQLite format 3\0");
+        write_db(&dir, "general/plain.db", &plain);
+        write_db(&dir, "general/stub.db", &[]);
+
+        let known = vec![
+            key_entry("session/session.db", &k_valid),
+            key_entry("general/plain.db", &k_dummy),
+            key_entry("general/stub.db", &k_dummy),
+            key_entry("message/deleted.db", &k_dummy),
+        ];
+        let check = check_all_keys_hmac(&dir, &known).expect("expected check");
+        assert!(check.ok);
+        assert!(check.detail.contains("1/1"), "detail={}", check.detail);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_keys_hmac_flags_invalid_hex_and_sorts_critical_first() {
+        let dir = temp_test_dir("invalid-hex-sort");
+        let k_new = [0x77u8; 32];
+        write_db(
+            &dir,
+            "message/message_resource.db",
+            &make_sqlcipher_page1(&k_new, &[0x03; 16]),
+        );
+        write_db(
+            &dir,
+            "message/message_0.db",
+            &make_sqlcipher_page1(&k_new, &[0x04; 16]),
+        );
+
+        let known = vec![
+            KeyEntry {
+                db_name: "message/message_resource.db".to_string(),
+                enc_key: "z".repeat(64),
+                salt: String::new(),
+            },
+            key_entry("message/message_0.db", &[0x88u8; 32]),
+        ];
+        let check = check_all_keys_hmac(&dir, &known).expect("expected check");
+        assert!(!check.ok);
+        assert!(check.blocking);
+        let idx_msg0 = check
+            .detail
+            .find("message/message_0.db")
+            .expect("message_0.db should appear");
+        let idx_res = check
+            .detail
+            .find("message/message_resource.db")
+            .expect("message_resource.db should appear");
+        assert!(
+            idx_msg0 < idx_res,
+            "critical shard should sort first: {}",
+            check.detail
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_keys_hmac_returns_none_when_no_encrypted_dbs_on_disk() {
+        let dir = temp_test_dir("none");
+        let known = vec![key_entry("message/missing.db", &[0x11u8; 32])];
+        assert!(check_all_keys_hmac(&dir, &known).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
