@@ -27,7 +27,7 @@ wx key list --json
 - **输出格式**：默认输出 YAML（省 token、适合直接阅读）；需要 `jq` 过滤或程序化解析字段时加 `--json`。
 - **时间参数**：所有 `--since` / `--until` 统一支持 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM`、ISO-8601、Unix 秒级时间戳、相对时长（`30m` / `24h` / `7d` / `2w` / `1mo`）及自然语言（`today` / `yesterday` / `今天` / `昨天` / `前天` / `上周` / `上个月` / `3天前`）。
 - **对象名称匹配**：`CHAT` 参数支持备注名、昵称、群名或 wxid 模糊匹配。拿不准准确名称或同名冲突时，先用 `wx contacts --query "<词>" --json` 或 `wx sessions --json` 定位后再传。
-- **条数与分页**：`-n` / `--limit` 的默认值仅用于控制单次输出体积，不是硬上限；需要更多记录时显式传 `-n`，长历史翻页优先用 `--after` / `--before` 游标而非深 `--offset`。
+- **条数与分页**：`-n` / `--limit` 的默认值仅用于控制单次输出体积，不是硬上限；需要更多记录时显式传 `-n`，长历史翻页优先用 `--older-than` / `--newer-than`（兼容旧名 `--after` / `--before`）游标而非深 `--offset`。
 - **结果 freshness（`meta` wrapper）**：`sessions` / `unread` / `history` / `search` / `new-messages` / `stats` / `attachments` 均返回 `{ ..., "meta": { "status", "unknown_shards", "chat_latest_timestamp", "session_last_timestamp" } }`：
   - `ok`：正常覆盖
   - `possibly_stale_unknown_shards`：磁盘有未收录密钥的新 `message_N.db`，先走上方缺失分片流程

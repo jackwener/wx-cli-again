@@ -117,11 +117,11 @@ enum Commands {
         /// 结束时间
         #[arg(long)]
         until: Option<String>,
-        /// 游标：只返回比该时间更旧的消息
-        #[arg(long)]
+        /// 倒序分页游标：只返回早于该时间的更旧消息（Unix 秒或日期；翻下一页，推荐用 --older-than）
+        #[arg(long, visible_alias = "older-than")]
         after: Option<String>,
-        /// 游标：只返回比该时间更新的消息
-        #[arg(long)]
+        /// 倒序分页游标：只返回晚于该时间的更新消息（Unix 秒或日期；翻上一页，推荐用 --newer-than）
+        #[arg(long, visible_alias = "newer-than")]
         before: Option<String>,
         #[arg(long = "type", value_name = "TYPE", help = MSG_TYPE_HELP, value_parser = clap_parse_msg_type)]
         msg_type: Option<String>,
@@ -1772,6 +1772,27 @@ mod clap_msg_type_wiring_tests {
             msg.contains("未知消息类型") || msg.contains("nope"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn history_supports_older_than_and_newer_than_cursor_aliases() {
+        let cli = Cli::try_parse_from([
+            "wx",
+            "history",
+            "Alice",
+            "--older-than",
+            "1700000000",
+            "--newer-than",
+            "1690000000",
+        ])
+        .expect("--older-than / --newer-than aliases must parse");
+        match cli.command {
+            super::Commands::History { after, before, .. } => {
+                assert_eq!(after.as_deref(), Some("1700000000"));
+                assert_eq!(before.as_deref(), Some("1690000000"));
+            }
+            _ => panic!("expected History"),
+        }
     }
 
     #[test]
