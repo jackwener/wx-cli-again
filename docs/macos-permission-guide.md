@@ -1,6 +1,8 @@
 # macOS WeChat 密钥提取：权限与签名完全指南
 
 > 基于多台机器 (macOS 10.15 ~ 15.x, Intel + Apple Silicon) 的实测经验总结。
+>
+> 本文聚焦 macOS 下的权限、签名与 TCC 机制；安装、常规 `wx init` / 分片补齐与 MCP 部署步骤见 [部署与初始化指南](deployment.md)。
 
 ## 核心结论
 
