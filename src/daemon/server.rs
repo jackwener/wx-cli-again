@@ -309,6 +309,15 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 Err(e) => Response::err(e.to_string()),
             }
         }
+        Record {
+            chat,
+            local_id,
+            list,
+            limit,
+        } => match super::query_ext::q_record(db, &names_arc, &chat, local_id, list, limit).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        },
         Revoked {
             chat,
             since,

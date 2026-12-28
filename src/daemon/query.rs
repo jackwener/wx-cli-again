@@ -2645,19 +2645,7 @@ pub(crate) fn extract_indexable_text(lo32: i64, data: &[u8], ct: i64, is_group: 
                 raw
             }
         }
-        49 => {
-            let mut formatted = fmt_content(0, lo32, &raw, is_group);
-            if appmsg_type_code(&raw) == Some(19) {
-                let (items, _) = super::query_ext::parse_forward_record(&raw, 6, 200);
-                for it in items {
-                    if let Some(c) = it["content"].as_str() {
-                        formatted.push(' ');
-                        formatted.push_str(c);
-                    }
-                }
-            }
-            formatted
-        }
+        49 => fmt_content(0, lo32, &raw, is_group),
         48 | 42 | 10000 | 10002 => fmt_content(0, lo32, &raw, is_group),
         _ => String::new(),
     }
@@ -2712,13 +2700,12 @@ pub fn fmt_type(t: i64) -> String {
     }
 }
 
-/// 从 appmsg XML 提取 `<type>` 子类型（57=引用, 6=文件, 5=链接…）。
+/// 从 appmsg XML 提取 `<type>` 子类型（57=引用, 6=文件, 5=链接, 19=合并转发…）。
 pub fn appmsg_type_code(content: &str) -> Option<i64> {
     let xml = strip_group_prefix(content);
-    if !xml.contains("<appmsg") {
-        return None;
-    }
-    extract_xml_text(&xml, "type")
+    let appmsg_idx = xml.find("<appmsg")?;
+    let scope = &xml[appmsg_idx..];
+    extract_xml_text(scope, "type")
         .and_then(|s| s.trim().parse::<i64>().ok())
         .filter(|&n| n > 0)
 }
@@ -2755,6 +2742,11 @@ pub fn attach_type_fields(msg: &mut Value, local_type: i64, content: &str) {
                     5 => {
                         if let Some(link) = parse_link_metadata(content) {
                             obj.insert("link".into(), link);
+                        }
+                    }
+                    19 => {
+                        if let Some(rec) = super::record::parse_record_appmsg(content) {
+                            obj.insert("record".into(), rec.to_summary_json());
                         }
                     }
                     _ => {}
@@ -2948,6 +2940,11 @@ fn parse_sysmsg(xml: &str) -> Option<String> {
 }
 
 fn parse_appmsg(text: &str) -> Option<String> {
+    if appmsg_type_code(text) == Some(19) {
+        if let Some(parsed) = super::record::parse_record_appmsg(text) {
+            return Some(parsed.format_text());
+        }
+    }
     if let Some(parsed) = parse_appmsg_dom(text) {
         return Some(parsed);
     }
@@ -2955,13 +2952,14 @@ fn parse_appmsg(text: &str) -> Option<String> {
 }
 
 fn parse_appmsg_dom(text: &str) -> Option<String> {
-    let doc = Document::parse(text).ok()?;
+    let sanitized = super::record::sanitize_xml(text);
+    let doc = Document::parse(&sanitized).ok()?;
     let appmsg = doc.descendants().find(|node| node.has_tag_name("appmsg"))?;
     let title = xml_text(xml_child(appmsg, "title")).unwrap_or_default();
     let atype = xml_text(xml_child(appmsg, "type")).unwrap_or_default();
     match atype.as_str() {
         "6" => Some(format_file_appmsg(appmsg, &title)),
-        "19" => Some(format_record_appmsg(appmsg, &title)),
+        "19" => super::record::parse_record_appmsg(text).map(|r| r.format_text()),
         "51" => Some(format_finder_appmsg(&doc, "[视频号]", "finderFeed")),
         "63" | "88" => Some(format_finder_appmsg(&doc, "[视频号直播]", "finderLive")),
         _ => None,
@@ -3028,6 +3026,17 @@ fn parse_appmsg_legacy(text: &str) -> Option<String> {
                 Some(quote)
             }
         }
+        "19" => {
+            if let Some(parsed) = super::record::parse_record_appmsg(text) {
+                Some(parsed.format_text())
+            } else {
+                Some(if !title.is_empty() {
+                    format!("[合并聊天记录] {}", title)
+                } else {
+                    "[合并聊天记录]".into()
+                })
+            }
+        }
         "33" | "36" | "44" => Some(if !title.is_empty() {
             format!("[小程序] {}", title)
         } else {
@@ -3066,96 +3075,6 @@ fn format_file_appmsg<'a, 'input>(appmsg: Node<'a, 'input>, title: &str) -> Stri
         base
     } else {
         format!("{} ({})", base, meta.join(", "))
-    }
-}
-
-fn format_record_appmsg<'a, 'input>(appmsg: Node<'a, 'input>, title: &str) -> String {
-    let items = record_item_lines(appmsg);
-    let mut header = if !title.is_empty() {
-        format!("[合并聊天记录] {}", title)
-    } else {
-        "[合并聊天记录]".into()
-    };
-    if !items.is_empty() {
-        header.push_str(&format!(" ({}条)", items.len()));
-    }
-
-    let mut lines = vec![header];
-    if items.is_empty() {
-        if let Some(desc) = xml_text(xml_child(appmsg, "des")).filter(|desc| !desc.is_empty()) {
-            lines.push(format!("  {}", collapse_text(&desc, 120)));
-        }
-    } else {
-        for item in items.iter().take(10) {
-            lines.push(format!("  - {}", item));
-        }
-        if items.len() > 10 {
-            lines.push(format!("  - ... 还有{}条", items.len() - 10));
-        }
-    }
-    lines.join("\n")
-}
-
-fn record_item_lines<'a, 'input>(appmsg: Node<'a, 'input>) -> Vec<String> {
-    let mut lines = record_item_lines_from_node(appmsg);
-    if !lines.is_empty() {
-        return lines;
-    }
-
-    let Some(record_xml) =
-        xml_text(xml_child(appmsg, "recorditem")).filter(|value| !value.is_empty())
-    else {
-        return Vec::new();
-    };
-    let unescaped = unescape_html(&record_xml);
-    for candidate in [&record_xml, &unescaped] {
-        if let Ok(doc) = Document::parse(candidate) {
-            lines = record_item_lines_from_node(doc.root_element());
-            if !lines.is_empty() {
-                break;
-            }
-        }
-    }
-    lines
-}
-
-fn record_item_lines_from_node<'a, 'input>(node: Node<'a, 'input>) -> Vec<String> {
-    node.descendants()
-        .filter(|child| child.has_tag_name("dataitem"))
-        .filter_map(format_record_item)
-        .collect()
-}
-
-fn format_record_item<'a, 'input>(item: Node<'a, 'input>) -> Option<String> {
-    let name = first_child_text(item, &["sourcename", "datasrcname", "sourceusername"]);
-    let desc = first_child_text(item, &["datadesc", "datatitle", "datafmt"]).or_else(|| {
-        item.attribute("datatype")
-            .and_then(record_datatype_label)
-            .map(str::to_string)
-    })?;
-    let desc = collapse_text(&desc, 100);
-    if let Some(name) = name.filter(|value| !value.is_empty()) {
-        Some(format!("{}: {}", name, desc))
-    } else {
-        Some(desc)
-    }
-}
-
-fn first_child_text<'a, 'input>(node: Node<'a, 'input>, tags: &[&str]) -> Option<String> {
-    tags.iter()
-        .find_map(|tag| xml_text(xml_child(node, tag)))
-        .filter(|value| !value.is_empty())
-}
-
-fn record_datatype_label(datatype: &str) -> Option<&'static str> {
-    match datatype {
-        "1" => Some("[文本]"),
-        "2" => Some("[图片]"),
-        "3" => Some("[语音]"),
-        "4" => Some("[视频]"),
-        "6" => Some("[文件]"),
-        "17" => Some("[链接]"),
-        _ => None,
     }
 }
 
@@ -3212,7 +3131,7 @@ fn collapse_text(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn format_byte_size(bytes: u64) -> String {
+pub(crate) fn format_byte_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
@@ -3738,12 +3657,10 @@ mod appmsg_tests {
 </msg>
         "#;
 
-        assert_eq!(
-            parse_appmsg(xml).as_deref(),
-            Some(
-                "[合并聊天记录] 群聊的聊天记录 (2条)\n  - 张三: 早上好 & coffee\n  - 李四: [图片]"
-            )
-        );
+        let parsed = parse_appmsg(xml).expect("should parse record appmsg");
+        assert!(parsed.starts_with("[合并聊天记录] 群聊的聊天记录 (2条)\n"));
+        assert!(parsed.contains("张三: 早上好 & coffee"));
+        assert!(parsed.contains("李四: [图片]"));
     }
 
     #[test]

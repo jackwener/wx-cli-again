@@ -93,6 +93,16 @@ pub enum Request {
         #[serde(default = "default_context_10")]
         after: usize,
     },
+    /// 列出或完整展开合并转发聊天记录合集（appmsg_type == 19）
+    Record {
+        chat: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        list: bool,
+        #[serde(default = "default_limit_20")]
+        limit: usize,
+    },
     /// 撤回消息审计
     Revoked {
         #[serde(default, skip_serializing_if = "Option::is_none")]

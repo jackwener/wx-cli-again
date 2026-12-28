@@ -149,6 +149,34 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// 完整展开或列出合并转发聊天记录合集（不截断 10 条，支持嵌套与文件元数据）
+    Record {
+        /// 聊天对象名称（支持模糊匹配）
+        chat: String,
+        /// 指定合并转发消息的 local_id（留空默认取该会话最新一条合集）
+        #[arg(long)]
+        local_id: Option<i64>,
+        /// 仅列出该会话中的合并转发合集清单
+        #[arg(long)]
+        list: bool,
+        /// `--list` 时最多列出条数
+        #[arg(short = 'n', long, default_value = "20")]
+        limit: usize,
+        /// 导出格式（非 `--list` 时生效）
+        #[arg(
+            short = 'f',
+            long,
+            default_value = "markdown",
+            value_parser = ["markdown", "txt", "json", "yaml"]
+        )]
+        format: String,
+        /// 输出文件路径（省略则打印到 stdout）
+        #[arg(short = 'o', long)]
+        output: Option<String>,
+        /// 输出完整结构化 JSON（等价于 `-f json`）
+        #[arg(long)]
+        json: bool,
+    },
     /// 搜索消息（加 --fast 走本地 CJK FTS5 毫秒级索引）
     Search {
         /// 搜索关键词
@@ -1213,6 +1241,15 @@ fn dispatch(cli: Cli) -> Result<()> {
             after,
             json,
         } => extended::cmd_context(chat, local_id, timestamp, before, after, json),
+        Commands::Record {
+            chat,
+            local_id,
+            list,
+            limit,
+            format,
+            output,
+            json,
+        } => extended::cmd_record(chat, local_id, list, limit, format, output, json),
         Commands::Search {
             keyword,
             chats,
@@ -1748,6 +1785,9 @@ mod clap_msg_type_wiring_tests {
             vec!["wx", "common-groups", "--intro", "Alice"],
             vec!["wx", "announcements"],
             vec!["wx", "context", "Alice", "--local-id", "42"],
+            vec!["wx", "record", "Alice"],
+            vec!["wx", "record", "Alice", "--list", "-n", "10"],
+            vec!["wx", "record", "Alice", "--local-id", "42", "-f", "markdown", "-o", "out.md"],
             vec!["wx", "revoked", "--since", "7d"],
             vec!["wx", "index", "status"],
             vec!["wx", "storage", "summary", "--top", "10"],
