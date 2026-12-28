@@ -111,9 +111,17 @@ pub fn cmd_record(
             if eff_format == "txt" {
                 parsed.format_text()
             } else {
+                let raw_sender = resp.data["sender"].as_str().unwrap_or("");
+                let sender_display = if raw_sender.is_empty()
+                    && resp.data["is_self"].as_bool() == Some(true)
+                {
+                    "我"
+                } else {
+                    raw_sender
+                };
                 parsed.format_markdown(
                     resp.data["chat"].as_str().unwrap_or(""),
-                    resp.data["sender"].as_str().unwrap_or(""),
+                    sender_display,
                     resp.data["time"].as_str().unwrap_or(""),
                     resp.data["local_id"].as_i64().unwrap_or(0),
                 )

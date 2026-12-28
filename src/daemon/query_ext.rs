@@ -12,7 +12,7 @@ use super::query::{
     add_sender_identity, appmsg_type_code, appmsg_url_for_message, attach_type_fields,
     chat_type_of, decompress_message, find_msg_shards, fmt_content, fmt_time, fmt_type,
     get_content_bytes, load_group_nicknames, load_id2u, q_sessions, resolve_chat_strict,
-    sender_label, sender_username, type_code, type_id, Names,
+    resolve_message_sender, sender_label, sender_username, type_code, type_id, Names,
 };
 
 /// Decode a protobuf varint starting at `offset`.
@@ -1247,8 +1247,10 @@ pub async fn q_record(
         HashMap::new()
     };
 
-    // Candidate row: (create_time, local_id, sender, raw_content)
-    let mut matches: Vec<(i64, i64, String, String)> = Vec::new();
+    let owner_wxid = infer_owner_wxid(db, names);
+
+    // Candidate row: (create_time, local_id, sender, sender_username, is_self, raw_content)
+    let mut matches: Vec<(i64, i64, String, String, bool, String)> = Vec::new();
     let scan_limit = if list { limit.max(1) } else { 1 };
 
     for shard in &shards {
@@ -1257,77 +1259,74 @@ pub async fn q_record(
         };
         let tname = shard.table.clone();
         let uname = username.clone();
-        let disp = display.clone();
+        let owner2 = owner_wxid.clone();
         let names_map = names.map.clone();
         let gnick = group_nicknames.clone();
         let want_id = local_id;
         let per_shard_cap = if list { scan_limit.saturating_mul(2) } else { 1 };
 
-        let part: Vec<(i64, i64, String, String)> = tokio::task::spawn_blocking(move || {
-            let id2u = load_id2u(&conn);
-            let mut found = Vec::new();
-            let sql = if want_id.is_some() {
-                format!(
-                    "SELECT local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content
-                     FROM [{}] WHERE local_id = ?1 ORDER BY create_time DESC LIMIT 5",
-                    tname
-                )
-            } else {
-                format!(
-                    "SELECT local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content
-                     FROM [{}] WHERE (local_type & 4294967295) = 49 ORDER BY create_time DESC, local_id DESC",
-                    tname
-                )
-            };
-            let Ok(mut stmt) = conn.prepare(&sql) else {
-                return found;
-            };
-            let mapper = |r: &rusqlite::Row<'_>| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3).unwrap_or(0),
-                    get_content_bytes(r, 4),
-                    r.get::<_, i64>(5).unwrap_or(0),
-                ))
-            };
-            let rows_res = if let Some(lid) = want_id {
-                stmt.query_map([lid], mapper)
-            } else {
-                stmt.query_map([], mapper)
-            };
-            let Ok(rows) = rows_res else {
-                return found;
-            };
-            for row in rows.flatten() {
-                let (lid, ltype, ts, rsid, bytes, ct) = row;
-                if type_code(ltype) != 49 {
-                    continue;
+        let part: Vec<(i64, i64, String, String, bool, String)> =
+            tokio::task::spawn_blocking(move || {
+                let id2u = load_id2u(&conn);
+                let mut found = Vec::new();
+                let sql = if want_id.is_some() {
+                    format!(
+                        "SELECT local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content
+                         FROM [{}] WHERE local_id = ?1 ORDER BY create_time DESC LIMIT 5",
+                        tname
+                    )
+                } else {
+                    format!(
+                        "SELECT local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content
+                         FROM [{}] WHERE (local_type & 4294967295) = 49 ORDER BY create_time DESC, local_id DESC",
+                        tname
+                    )
+                };
+                let Ok(mut stmt) = conn.prepare(&sql) else {
+                    return found;
+                };
+                let mapper = |r: &rusqlite::Row<'_>| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3).unwrap_or(0),
+                        get_content_bytes(r, 4),
+                        r.get::<_, i64>(5).unwrap_or(0),
+                    ))
+                };
+                let rows_res = if let Some(lid) = want_id {
+                    stmt.query_map([lid], mapper)
+                } else {
+                    stmt.query_map([], mapper)
+                };
+                let Ok(rows) = rows_res else {
+                    return found;
+                };
+                for row in rows.flatten() {
+                    let (lid, ltype, ts, rsid, bytes, ct) = row;
+                    if type_code(ltype) != 49 {
+                        continue;
+                    }
+                    let raw = decompress_message(&bytes, ct);
+                    if appmsg_type_code(&raw) != Some(19) {
+                        continue;
+                    }
+                    let (resolved_sender_uname, is_self) =
+                        resolve_message_sender(rsid, &raw, is_group, &uname, &owner2, &id2u);
+                    let sender =
+                        sender_label(rsid, &raw, is_group, &uname, &id2u, &names_map, &gnick);
+                    found.push((ts, lid, sender, resolved_sender_uname, is_self, raw));
+                    if found.len() >= per_shard_cap {
+                        break;
+                    }
                 }
-                let raw = decompress_message(&bytes, ct);
-                if appmsg_type_code(&raw) != Some(19) {
-                    continue;
-                }
-                let mut sender =
-                    sender_label(rsid, &raw, is_group, &uname, &id2u, &names_map, &gnick);
-                if !is_group && sender.is_empty() {
-                    sender = disp.clone();
-                }
-                found.push((ts, lid, sender, raw));
-                if found.len() >= per_shard_cap {
-                    break;
-                }
-            }
-            found
-        })
-        .await
-        .unwrap_or_default();
+                found
+            })
+            .await
+            .unwrap_or_default();
 
         matches.extend(part);
-        if !list && local_id.is_some() && !matches.is_empty() {
-            break;
-        }
     }
 
     matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
@@ -1337,7 +1336,7 @@ pub async fn q_record(
         matches.truncate(limit.max(1));
         let records: Vec<Value> = matches
             .into_iter()
-            .map(|(ts, lid, sender, raw)| {
+            .map(|(ts, lid, sender, sender_uname, is_self, raw)| {
                 let parsed = super::record::parse_record_appmsg(&raw);
                 let title = parsed
                     .as_ref()
@@ -1346,16 +1345,21 @@ pub async fn q_record(
                 let item_count = parsed.as_ref().map(|p| p.item_count).unwrap_or(0);
                 let file_count = parsed.as_ref().map(|p| p.file_count()).unwrap_or(0);
                 let image_count = parsed.as_ref().map(|p| p.image_count()).unwrap_or(0);
-                json!({
+                let mut item = json!({
                     "local_id": lid,
                     "timestamp": ts,
                     "time": fmt_time(ts, "%Y-%m-%d %H:%M"),
                     "sender": sender,
+                    "is_self": is_self,
                     "title": title,
                     "item_count": item_count,
                     "file_count": file_count,
                     "image_count": image_count,
-                })
+                });
+                if !sender_uname.is_empty() {
+                    item["sender_username"] = Value::String(sender_uname);
+                }
+                item
             })
             .collect();
         return Ok(json!({
@@ -1366,7 +1370,7 @@ pub async fn q_record(
         }));
     }
 
-    let Some((ts, lid, sender, raw)) = matches.into_iter().next() else {
+    let Some((ts, lid, sender, sender_uname, is_self, raw)) = matches.into_iter().next() else {
         match local_id {
             Some(id) => anyhow::bail!("在 '{}' 中找不到 local_id={} 的合并转发聊天记录", display, id),
             None => anyhow::bail!("在 '{}' 中未找到合并转发聊天记录", display),
@@ -1382,13 +1386,14 @@ pub async fn q_record(
         items: Vec::new(),
     });
 
-    Ok(json!({
+    let mut out = json!({
         "chat": display,
         "username": username,
         "local_id": lid,
         "timestamp": ts,
         "time": time_str,
         "sender": sender,
+        "is_self": is_self,
         "title": parsed.title,
         "desc": parsed.desc,
         "item_count": parsed.item_count,
@@ -1396,7 +1401,11 @@ pub async fn q_record(
         "image_count": parsed.image_count(),
         "truncated": parsed.truncated,
         "items": parsed.items,
-    }))
+    });
+    if !sender_uname.is_empty() {
+        out["sender_username"] = Value::String(sender_uname);
+    }
+    Ok(out)
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {

@@ -243,13 +243,14 @@ pub fn parse_record_appmsg_with_limits(
 
     // Strategy 2: outer DOM failed or missed fields -> balanced tag extraction fallback.
     let scope = extract_balanced_tag_inner(xml, "appmsg").unwrap_or(xml);
+    let outer_scope = strip_balanced_tag(scope, "recorditem");
     if title.is_empty() {
-        if let Some(t) = extract_direct_tag_text(scope, "title") {
+        if let Some(t) = extract_direct_tag_text(&outer_scope, "title") {
             title = clean_field_text(&t);
         }
     }
     if desc.is_empty() {
-        if let Some(d) = extract_direct_tag_text(scope, "des") {
+        if let Some(d) = extract_direct_tag_text(&outer_scope, "des") {
             desc = clean_field_text(&d);
         }
     }
@@ -788,7 +789,7 @@ fn parse_dataitems_tolerant(
     }
 
     let mut pos = 0usize;
-    while let Some((open_attrs, body, next_pos)) = find_next_balanced_tag(xml, "dataitem", pos) {
+    while let Some((_, open_attrs, body, next_pos)) = find_next_balanced_tag(xml, "dataitem", pos) {
         pos = next_pos;
         if out.len() >= max_items {
             *truncated = true;
@@ -1137,12 +1138,12 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Find next balanced `<tag ...>body</tag>` starting at byte offset `from`,
 /// skipping `<![CDATA[...]]>` sections and respecting nested `<tag>` elements.
 /// Uses byte-level ASCII scanning so it is 100% UTF-8 safe (never slices mid-char).
-/// Returns `(open_tag_attrs, body_slice, next_byte_offset)`.
+/// Returns `(open_start_offset, open_tag_attrs, body_slice, next_byte_offset)`.
 fn find_next_balanced_tag<'a>(
     xml: &'a str,
     tag: &str,
     from: usize,
-) -> Option<(&'a str, &'a str, usize)> {
+) -> Option<(usize, &'a str, &'a str, usize)> {
     let bytes = xml.as_bytes();
     let tag_bytes = tag.as_bytes();
     let tag_len = tag_bytes.len();
@@ -1200,6 +1201,7 @@ fn find_next_balanced_tag<'a>(
                                         let close_end = after_close + cgt + 1;
                                         if depth == 0 {
                                             return Some((
+                                                i,
                                                 open_attrs,
                                                 &xml[body_start..j],
                                                 close_end,
@@ -1231,7 +1233,7 @@ fn find_next_balanced_tag<'a>(
                         j += 1;
                     }
                     // Unclosed tag fallback: take rest of string
-                    return Some((open_attrs, &xml[body_start..], bytes.len()));
+                    return Some((i, open_attrs, &xml[body_start..], bytes.len()));
                 }
             }
         }
@@ -1263,21 +1265,15 @@ fn find_tag_close_gt(bytes: &[u8]) -> Option<usize> {
 }
 
 fn extract_balanced_tag_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    find_next_balanced_tag(xml, tag, 0).map(|(_, body, _)| body)
+    find_next_balanced_tag(xml, tag, 0).map(|(_, _, body, _)| body)
 }
 
 fn strip_balanced_tag(xml: &str, tag: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut pos = 0usize;
-    let needle = format!("<{}", tag);
     while pos < xml.len() {
-        let Some(rel) = xml[pos..].find(&needle) else {
-            out.push_str(&xml[pos..]);
-            break;
-        };
-        let abs = pos + rel;
-        if let Some((_, _, next_pos)) = find_next_balanced_tag(xml, tag, abs) {
-            out.push_str(&xml[pos..abs]);
+        if let Some((open_start, _, _, next_pos)) = find_next_balanced_tag(xml, tag, pos) {
+            out.push_str(&xml[pos..open_start]);
             pos = next_pos;
         } else {
             out.push_str(&xml[pos..]);
@@ -1305,16 +1301,23 @@ fn first_tag_text_tolerant(xml: &str, tags: &[&str]) -> Option<String> {
 }
 
 fn extract_attr_from_open_tag(attrs: &str, name: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
     for quote in ['"', '\''] {
         let pat = format!("{}={}", name, quote);
-        if let Some(pos) = attrs.find(&pat) {
+        let mut start = 0usize;
+        while let Some(rel) = attrs[start..].find(&pat) {
+            let pos = start + rel;
+            let at_boundary = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
             let val_start = pos + pat.len();
-            if let Some(end_rel) = attrs[val_start..].find(quote) {
-                let val = attrs[val_start..val_start + end_rel].trim();
-                if !val.is_empty() {
-                    return Some(unescape_xml_once(val));
+            if at_boundary {
+                if let Some(end_rel) = attrs[val_start..].find(quote) {
+                    let val = attrs[val_start..val_start + end_rel].trim();
+                    if !val.is_empty() {
+                        return Some(unescape_xml_once(val));
+                    }
                 }
             }
+            start = val_start;
         }
     }
     None
@@ -1422,5 +1425,38 @@ mod tests {
         assert_eq!(parsed.items[0].sender, "张三🎉");
         assert_eq!(parsed.items[0].content, "中文内容 & emoji 🚀");
         assert_eq!(parsed.items[1].content, "[文件] sample_v2.pdf (2 KB, pdf)");
+    }
+
+    #[test]
+    fn strip_balanced_tag_preserves_similar_prefix_and_cdata_before_real_tag() {
+        let xml = "<datalist_extra>keep1</datalist_extra><![CDATA[<datalist>keep2</datalist>]]><datalist>drop</datalist><tail>keep3</tail>";
+        let stripped = strip_balanced_tag(xml, "datalist");
+        assert!(stripped.contains("<datalist_extra>keep1</datalist_extra>"));
+        assert!(stripped.contains("<![CDATA[<datalist>keep2</datalist>]]>"));
+        assert!(!stripped.contains("drop"));
+        assert!(stripped.contains("<tail>keep3</tail>"));
+    }
+
+    #[test]
+    fn extract_attr_respects_attribute_name_boundaries() {
+        assert_eq!(
+            extract_attr_from_open_tag(r#" custom_datatype="99" datatype="8""#, "datatype")
+                .as_deref(),
+            Some("8")
+        );
+        assert_eq!(
+            extract_attr_from_open_tag(r#"datatype="1""#, "datatype").as_deref(),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn fallback_outer_title_does_not_leak_nested_recorditem_title() {
+        // Broken outer XML with NO outer <title>, while inner <recorditem> has a <title> inside <weburlitem>.
+        let xml = r#"<msg><broken attr=1&2><appmsg><type>19</type><recorditem><recordinfo><datalist><dataitem datatype="5"><sourcename>Alice</sourcename><weburlitem><title>内嵌文章标题</title><link>https://example.com</link></weburlitem></dataitem></datalist></recordinfo></recorditem></appmsg></msg>"#;
+        let parsed = parse_record_appmsg(xml).expect("should parse");
+        assert_eq!(parsed.title, "");
+        assert_eq!(parsed.item_count, 1);
+        assert!(parsed.items[0].content.contains("内嵌文章标题"));
     }
 }
