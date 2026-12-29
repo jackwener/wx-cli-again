@@ -10,9 +10,10 @@ use std::collections::{HashMap, HashSet};
 use super::cache::DbCache;
 use super::query::{
     add_sender_identity, appmsg_type_code, appmsg_url_for_message, attach_type_fields,
-    chat_type_of, decompress_message, find_msg_shards, fmt_content, fmt_time, fmt_type,
-    get_content_bytes, load_group_nicknames, load_id2u, q_sessions, resolve_chat_strict,
-    resolve_message_sender, sender_label, sender_username, type_code, type_id, Names,
+    chat_type_of, decompress_message, find_msg_shards, fmt_content, fmt_content_with_voice,
+    fmt_time, fmt_type, get_content_bytes, load_group_nicknames, load_id2u, q_sessions,
+    resolve_chat_strict, resolve_message_sender, sender_label, sender_username, type_code,
+    type_id, Names,
 };
 
 /// Decode a protobuf varint starting at `offset`.
@@ -709,6 +710,7 @@ pub async fn q_context(
 
         let (b_part, a_part) = tokio::task::spawn_blocking(move || -> Result<(Vec<(i64, i64, Value)>, Vec<(i64, i64, Value)>)> {
             let id2u = load_id2u(&conn);
+            let packed_expr = super::packed::voice_packed_select_expr(&conn, &tname);
             let fetch = |sql: &str, lim: i64| -> Result<Vec<(i64, i64, Value)>> {
                 let mut stmt = conn.prepare(sql)?;
                 let rows = stmt
@@ -720,14 +722,28 @@ pub async fn q_context(
                             row.get::<_, i64>(3)?,
                             get_content_bytes(row, 4),
                             row.get::<_, i64>(5).unwrap_or(0),
+                            row.get::<_, Option<Vec<u8>>>(6).unwrap_or(None),
                         ))
                     })?
                     .filter_map(|r| r.ok())
-                    .map(|(lid, ltype, ts, rsid, bytes, ct)| {
+                    .map(|(lid, ltype, ts, rsid, bytes, ct, packed_blob)| {
                         let content = decompress_message(&bytes, ct);
+                        let voice_transcript = if type_code(ltype) == 34 {
+                            packed_blob
+                                .as_deref()
+                                .and_then(super::packed::extract_voice_transcript)
+                        } else {
+                            None
+                        };
                         let s_uname = sender_username(rsid, &content, is_group, &uname, &id2u);
                         let sender = sender_label(rsid, &content, is_group, &uname, &id2u, &names_map, &gnick);
-                        let text = fmt_content(lid, ltype, &content, is_group);
+                        let text = fmt_content_with_voice(
+                            lid,
+                            ltype,
+                            &content,
+                            is_group,
+                            voice_transcript.as_deref(),
+                        );
                         let mut m = json!({
                             "timestamp": ts,
                             "time": fmt_time(ts, "%Y-%m-%d %H:%M"),
@@ -737,6 +753,13 @@ pub async fn q_context(
                             "local_id": lid,
                         });
                         attach_type_fields(&mut m, ltype, &content);
+                        if type_code(ltype) == 34 {
+                            super::packed::attach_voice_fields(
+                                &mut m,
+                                &content,
+                                voice_transcript.as_deref(),
+                            );
+                        }
                         add_sender_identity(&mut m, is_group, &s_uname, &names_map, &gnick);
                         if let Some(u) = appmsg_url_for_message(ltype, &content) {
                             m["url"] = Value::String(u);
@@ -749,17 +772,17 @@ pub async fn q_context(
 
             let b = fetch(
                 &format!(
-                    "SELECT local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content
+                    "SELECT local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content, {}
                      FROM [{}] WHERE create_time <= ?1 ORDER BY create_time DESC, local_id DESC LIMIT ?2",
-                    tname
+                    packed_expr, tname
                 ),
                 cap_b,
             )?;
             let a = fetch(
                 &format!(
-                    "SELECT local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content
+                    "SELECT local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content, {}
                      FROM [{}] WHERE create_time > ?1 ORDER BY create_time ASC, local_id ASC LIMIT ?2",
-                    tname
+                    packed_expr, tname
                 ),
                 cap_a,
             )?;
@@ -1008,11 +1031,12 @@ pub async fn q_batch_history(
                 } else {
                     format!("WHERE {}", clauses.join(" AND "))
                 };
+                let packed_expr = super::packed::voice_packed_select_expr(&conn, &tname);
                 let sql = format!(
                     "SELECT local_id, local_type, create_time, real_sender_id,
-                            message_content, WCDB_CT_message_content
+                            message_content, WCDB_CT_message_content, {}
                      FROM [{}] {} ORDER BY create_time DESC LIMIT ?",
-                    tname, where_sql
+                    packed_expr, tname, where_sql
                 );
                 params.push(Box::new(cap));
                 let refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
@@ -1027,18 +1051,32 @@ pub async fn q_batch_history(
                         r.get::<_, i64>(3).unwrap_or(0),
                         get_content_bytes(r, 4),
                         r.get::<_, i64>(5).unwrap_or(0),
+                        r.get::<_, Option<Vec<u8>>>(6).unwrap_or(None),
                     ))
                 })
                 .ok()
                 .map(|it| {
                     it.filter_map(|x| x.ok())
-                        .map(|(lid, ltype, ts, rsid, bytes, ct)| {
+                        .map(|(lid, ltype, ts, rsid, bytes, ct, packed_blob)| {
                             let raw = decompress_message(&bytes, ct);
+                            let lo = type_code(ltype);
+                            let voice_transcript = if lo == 34 {
+                                packed_blob
+                                    .as_deref()
+                                    .and_then(super::packed::extract_voice_transcript)
+                            } else {
+                                None
+                            };
                             let s_uname = sender_username(rsid, &raw, is_group, &uname2, &id2u);
                             let sender = sender_label(rsid, &raw, is_group, &uname2, &id2u, &names_map, &gnick2);
                             let is_self = detect_is_self(is_group, &s_uname, &uname2, &owner2);
-                            let text = fmt_content(lid, ltype, &raw, is_group);
-                            let lo = type_code(ltype);
+                            let text = fmt_content_with_voice(
+                                lid,
+                                ltype,
+                                &raw,
+                                is_group,
+                                voice_transcript.as_deref(),
+                            );
                             let at = if lo == 49 { appmsg_type_code(&raw) } else { None };
                             let mut row = json!({
                                 "local_id": lid,
@@ -1052,6 +1090,18 @@ pub async fn q_batch_history(
                                 "type": fmt_type(ltype),
                                 "content": text,
                             });
+                            if lo == 34 {
+                                super::packed::attach_voice_fields(
+                                    &mut row,
+                                    &raw,
+                                    voice_transcript.as_deref(),
+                                );
+                            }
+                            if lo == 50 {
+                                if let Some(call) = super::packed::parse_call_metadata(&raw) {
+                                    row["call"] = call.to_json();
+                                }
+                            }
                             if let Some(a) = at {
                                 row["appmsg_type"] = json!(a);
                             }
@@ -1408,6 +1458,743 @@ pub async fn q_record(
     Ok(out)
 }
 
+/// `wx calls`: query structured voice/video call records (`local_type == 50`) across one chat or recent chats.
+pub async fn q_calls(
+    db: &DbCache,
+    names: &Names,
+    chat: Option<String>,
+    missed_only: bool,
+    since: Option<i64>,
+    until: Option<i64>,
+    limit: usize,
+) -> Result<Value> {
+    let limit = limit.max(1);
+    let owner_wxid = infer_owner_wxid(db, names);
+    let target_chats: Vec<String> = if let Some(c) = chat {
+        let u = resolve_chat_strict(db, names, &c, true).await?;
+        vec![u]
+    } else {
+        let sess = q_sessions(db, names, 80, false, false).await?;
+        sess["sessions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| {
+                let u = s["username"].as_str()?.to_string();
+                let last_ts = s["timestamp"].as_i64().unwrap_or(0);
+                if let Some(s0) = since {
+                    if last_ts > 0 && last_ts < s0 {
+                        return None;
+                    }
+                }
+                Some(u)
+            })
+            .filter(|u| matches!(chat_type_of(u, names), "private" | "group"))
+            .collect()
+    };
+
+    let mut calls: Vec<Value> = Vec::new();
+    let mut seen: HashSet<(String, i64, i64)> = HashSet::new();
+    let per_shard_cap = (limit.saturating_mul(2)).clamp(50, 500) as i64;
+
+    for uname in target_chats {
+        let display = names.display(&uname);
+        let is_group = chat_type_of(&uname, names) == "group";
+        let Ok((shards, _)) = find_msg_shards(db, names, &uname, since, until).await else {
+            continue;
+        };
+        let gnick = if is_group {
+            load_group_nicknames(db, &uname).await.unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        for shard in shards {
+            let Ok(Some((conn, _))) = db.open_query_conn(&shard.rel_key).await else {
+                continue;
+            };
+            let tname = shard.table.clone();
+            let uname2 = uname.clone();
+            let disp2 = display.clone();
+            let owner2 = owner_wxid.clone();
+            let names_map = names.map.clone();
+            let gnick2 = gnick.clone();
+            let rows = tokio::task::spawn_blocking(move || -> Vec<Value> {
+                let id2u = load_id2u(&conn);
+                let mut clauses = vec!["(local_type & 4294967295) = 50".to_string()];
+                let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+                if let Some(s) = since {
+                    clauses.push("create_time >= ?".into());
+                    params.push(Box::new(s));
+                }
+                if let Some(u) = until {
+                    clauses.push("create_time <= ?".into());
+                    params.push(Box::new(u));
+                }
+                let sql = format!(
+                    "SELECT local_id, local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content
+                     FROM [{}] WHERE {} ORDER BY create_time DESC, local_id DESC LIMIT ?",
+                    tname,
+                    clauses.join(" AND ")
+                );
+                params.push(Box::new(per_shard_cap));
+                let refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+                let Ok(mut stmt) = conn.prepare(&sql) else {
+                    return Vec::new();
+                };
+                stmt.query_map(refs.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3).unwrap_or(0),
+                        get_content_bytes(r, 4),
+                        r.get::<_, i64>(5).unwrap_or(0),
+                    ))
+                })
+                .ok()
+                .map(|it| {
+                    it.filter_map(|x| x.ok())
+                        .filter_map(|(lid, _lt, ts, rsid, bytes, ct)| {
+                            let raw = decompress_message(&bytes, ct);
+                            let meta = super::packed::parse_call_metadata(&raw)?;
+                            if missed_only && meta.outcome != "missed" {
+                                return None;
+                            }
+                            let (resolved_sender_uname, is_self) = resolve_message_sender(
+                                rsid, &raw, is_group, &uname2, &owner2, &id2u,
+                            );
+                            let group_sender_uname =
+                                sender_username(rsid, &raw, is_group, &uname2, &id2u);
+                            let sender = sender_label(
+                                rsid, &raw, is_group, &uname2, &id2u, &names_map, &gnick2,
+                            );
+                            let mut item = json!({
+                                "chat": disp2,
+                                "username": uname2,
+                                "is_group": is_group,
+                                "local_id": lid,
+                                "timestamp": ts,
+                                "time": fmt_time(ts, "%Y-%m-%d %H:%M"),
+                                "sender": sender,
+                                "is_self": is_self,
+                                "content": meta.format_text(),
+                                "call": meta.to_json(),
+                            });
+                            if !resolved_sender_uname.is_empty() {
+                                item["sender_username"] = Value::String(resolved_sender_uname);
+                            }
+                            add_sender_identity(
+                                &mut item,
+                                is_group,
+                                &group_sender_uname,
+                                &names_map,
+                                &gnick2,
+                            );
+                            Some(item)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+
+            for row in rows {
+                let key = (
+                    row["username"].as_str().unwrap_or("").to_string(),
+                    row["timestamp"].as_i64().unwrap_or(0),
+                    row["local_id"].as_i64().unwrap_or(0),
+                );
+                if seen.insert(key) {
+                    calls.push(row);
+                }
+            }
+        }
+    }
+
+    calls.sort_by(|a, b| {
+        b["timestamp"]
+            .as_i64()
+            .unwrap_or(0)
+            .cmp(&a["timestamp"].as_i64().unwrap_or(0))
+            .then_with(|| {
+                b["local_id"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .cmp(&a["local_id"].as_i64().unwrap_or(0))
+            })
+    });
+    calls.truncate(limit);
+
+    let mut answered = 0usize;
+    let mut missed = 0usize;
+    let mut cancelled = 0usize;
+    let mut declined = 0usize;
+    let mut busy = 0usize;
+    let mut total_duration_sec = 0u64;
+    for c in &calls {
+        match c["call"]["outcome"].as_str().unwrap_or("") {
+            "answered" => answered += 1,
+            "missed" => missed += 1,
+            "cancelled" => cancelled += 1,
+            "declined" => declined += 1,
+            "busy" => busy += 1,
+            _ => {}
+        }
+        total_duration_sec = total_duration_sec
+            .saturating_add(c["call"]["duration_sec"].as_u64().unwrap_or(0));
+    }
+
+    Ok(json!({
+        "count": calls.len(),
+        "summary": {
+            "answered": answered,
+            "missed": missed,
+            "cancelled": cancelled,
+            "declined": declined,
+            "busy": busy,
+            "total_duration_sec": total_duration_sec,
+        },
+        "calls": calls,
+    }))
+}
+
+fn is_safe_ident(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
+    if !is_safe_ident(table) {
+        return HashSet::new();
+    }
+    let sql = format!("PRAGMA table_info([{}])", table);
+    conn.prepare(&sql)
+        .and_then(|mut stmt| {
+            let mut cols = HashSet::new();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                if let Ok(name) = r.get::<_, String>(1) {
+                    cols.insert(name);
+                }
+            }
+            Ok(cols)
+        })
+        .unwrap_or_default()
+}
+
+fn pick_col<'a>(cols: &HashSet<String>, candidates: &[&'a str]) -> Option<&'a str> {
+    candidates.iter().find(|&&cand| cols.contains(cand)).copied()
+}
+
+fn normalize_epoch_secs(ts: i64) -> i64 {
+    if ts > 10_000_000_000 {
+        ts / 1000
+    } else {
+        ts
+    }
+}
+
+/// Pure SQLite query helper for `solitaire/solitaire.db` (also directly unit-tested).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn query_solitaires_conn(
+    conn: &Connection,
+    names_map: &HashMap<String, String>,
+    md5_to_uname: &HashMap<String, String>,
+    target_username: Option<&str>,
+    query: Option<&str>,
+    since: Option<i64>,
+    until: Option<i64>,
+    limit: usize,
+) -> Value {
+    let limit = limit.max(1);
+    let target_md5 = target_username.map(|u| format!("{:x}", md5::compute(u.as_bytes())));
+    let q_lower = query
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut tables: Vec<(String, String)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Solitaire_%'",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for name in rows.flatten() {
+                if let Some(hex) = name.strip_prefix("Solitaire_") {
+                    if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        let hex_lower = hex.to_ascii_lowercase();
+                        if let Some(ref want) = target_md5 {
+                            if &hex_lower != want {
+                                continue;
+                            }
+                        }
+                        tables.push((name, hex_lower));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut records: Vec<Value> = Vec::new();
+    for (tname, md5_hex) in tables {
+        if !is_safe_ident(&tname) {
+            continue;
+        }
+        let cols = table_columns(conn, &tname);
+        if cols.is_empty() {
+            continue;
+        }
+        let col_sid = pick_col(&cols, &["sid", "solitaire_id", "id"]);
+        let col_time = pick_col(&cols, &["active_time", "update_time", "create_time", "timestamp"]);
+        let col_header = pick_col(&cols, &["header"]);
+        let col_footer = pick_col(&cols, &["footer"]);
+        let col_content = pick_col(&cols, &["content", "solitaire_string", "items", "body"]);
+        let col_creator = pick_col(&cols, &["creator", "from_username", "username"]);
+
+        let sel_expr = |c: Option<&str>, fallback: &str| -> String {
+            match c {
+                Some(name) => format!("COALESCE(CAST([{}] AS TEXT), '')", name),
+                None => fallback.to_string(),
+            }
+        };
+        let time_expr = match col_time {
+            Some(name) => format!("COALESCE([{}], 0)", name),
+            None => "0".to_string(),
+        };
+        let order_clause = match col_time {
+            Some(name) => format!("ORDER BY [{}] DESC", name),
+            None => "ORDER BY rowid DESC".to_string(),
+        };
+        let sql = format!(
+            "SELECT {}, {}, {}, {}, {}, {} FROM [{}] {} LIMIT 500",
+            sel_expr(col_sid, "CAST(rowid AS TEXT)"),
+            time_expr,
+            sel_expr(col_header, "''"),
+            sel_expr(col_content, "''"),
+            sel_expr(col_footer, "''"),
+            sel_expr(col_creator, "''"),
+            tname,
+            order_clause,
+        );
+
+        let uname = md5_to_uname
+            .get(&md5_hex)
+            .cloned()
+            .or_else(|| target_username.map(|s| s.to_string()))
+            .unwrap_or_else(|| format!("md5:{}", md5_hex));
+        let display = names_map
+            .get(&uname)
+            .cloned()
+            .unwrap_or_else(|| uname.clone());
+
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            continue;
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0).unwrap_or_default(),
+                r.get::<_, i64>(1).unwrap_or(0),
+                r.get::<_, String>(2).unwrap_or_default(),
+                r.get::<_, String>(3).unwrap_or_default(),
+                r.get::<_, String>(4).unwrap_or_default(),
+                r.get::<_, String>(5).unwrap_or_default(),
+            ))
+        }) else {
+            continue;
+        };
+
+        for row in rows.flatten() {
+            let (sid, raw_ts, header, content, footer, creator_raw) = row;
+            let ts = normalize_epoch_secs(raw_ts);
+            if let Some(s) = since {
+                if ts > 0 && ts < s {
+                    continue;
+                }
+            }
+            if let Some(u) = until {
+                if ts > 0 && ts > u {
+                    continue;
+                }
+            }
+
+            let items: Vec<String> = content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| l.to_string())
+                .collect();
+            let combined_text = [header.as_str(), content.as_str(), footer.as_str()]
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            if let Some(ref ql) = q_lower {
+                let hay = format!("{} {} {}", display, uname, combined_text).to_lowercase();
+                if !hay.contains(ql) {
+                    continue;
+                }
+            }
+
+            let mut item = json!({
+                "chat": display,
+                "username": uname,
+                "sid": sid,
+                "timestamp": ts,
+                "time": if ts > 0 { fmt_time(ts, "%Y-%m-%d %H:%M") } else { String::new() },
+                "header": header.trim(),
+                "footer": footer.trim(),
+                "item_count": items.len(),
+                "items": items,
+                "content": combined_text,
+            });
+            if !creator_raw.is_empty() {
+                let creator_name = names_map
+                    .get(&creator_raw)
+                    .cloned()
+                    .unwrap_or_else(|| creator_raw.clone());
+                item["creator"] = json!(creator_name);
+                item["creator_username"] = json!(creator_raw);
+            }
+            records.push(item);
+        }
+    }
+
+    records.sort_by(|a, b| {
+        b["timestamp"]
+            .as_i64()
+            .unwrap_or(0)
+            .cmp(&a["timestamp"].as_i64().unwrap_or(0))
+    });
+    records.truncate(limit);
+
+    json!({
+        "count": records.len(),
+        "solitaires": records,
+    })
+}
+
+/// `wx solitaires`: read WeChat group solitaire records from `solitaire/solitaire.db`.
+pub async fn q_solitaires(
+    db: &DbCache,
+    names: &Names,
+    chat: Option<String>,
+    query: Option<String>,
+    since: Option<i64>,
+    until: Option<i64>,
+    limit: usize,
+) -> Result<Value> {
+    let target_uname = if let Some(ref c) = chat {
+        Some(resolve_chat_strict(db, names, c, true).await?)
+    } else {
+        None
+    };
+
+    let conn_opt = match db.open_query_conn("solitaire/solitaire.db").await? {
+        Some(c) => Some(c),
+        None => db.open_query_conn("solitaire.db").await?,
+    };
+    let Some((conn, _)) = conn_opt else {
+        return Ok(json!({
+            "count": 0,
+            "solitaires": [],
+            "note": "未找到 solitaire/solitaire.db 或缺少对应密钥（若存在该库，请先运行 `wx key extract` 补全密钥）",
+        }));
+    };
+
+    let names_map = names.map.clone();
+    let md5_map = names.md5_to_uname.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        query_solitaires_conn(
+            &conn,
+            &names_map,
+            &md5_map,
+            target_uname.as_deref(),
+            query.as_deref(),
+            since,
+            until,
+            limit,
+        )
+    })
+    .await
+    .context("solitaires query task join failed")?;
+
+    Ok(res)
+}
+
+fn friend_request_source_label(scene: i64) -> String {
+    match scene {
+        1 => "qq_search".into(),
+        3 => "wechat_id_search".into(),
+        6 => "friend_verify".into(),
+        10 | 13 => "mobile_contacts".into(),
+        14 => "group_chat".into(),
+        15 => "phone_search".into(),
+        17 => "contact_card".into(),
+        18 => "nearby".into(),
+        25 => "drift_bottle".into(),
+        30 => "qr_code".into(),
+        0 => "unknown".into(),
+        other => format!("scene_{}", other),
+    }
+}
+
+/// Pure SQLite query helper for `general/general.db` `FMessageTable` (also directly unit-tested).
+pub(crate) fn query_friend_requests_conn(
+    conn: &Connection,
+    names_map: &HashMap<String, String>,
+    direction: Option<&str>,
+    query: Option<&str>,
+    since: Option<i64>,
+    until: Option<i64>,
+    limit: usize,
+) -> Value {
+    let limit = limit.max(1);
+    let dir_filter = direction
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let q_lower = query
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let table_name: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type='table' AND lower(name) IN ('fmessagetable', 'fmessage_table', 'fmessage') LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+    let Some(tname) = table_name.filter(|t| is_safe_ident(t)) else {
+        return json!({
+            "count": 0,
+            "friend_requests": [],
+            "note": "general/general.db 中未发现 FMessageTable",
+        });
+    };
+
+    let cols = table_columns(conn, &tname);
+    let col_user = pick_col(&cols, &["user_name_", "username", "user_name", "talker"]);
+    let col_ts = pick_col(&cols, &["timestamp_", "create_time", "timestamp", "time"]);
+    let col_sender = pick_col(&cols, &["is_sender_", "is_sender"]);
+    let col_type = pick_col(&cols, &["type_", "type", "state"]);
+    let col_scene = pick_col(&cols, &["scene_", "scene", "add_scene"]);
+    let col_content = pick_col(&cols, &["content_", "content", "msg_content", "verify_content"]);
+    let col_remark = pick_col(&cols, &["remark_", "remark"]);
+    let col_nick = pick_col(&cols, &["nick_name_", "nickname_", "nick_name", "nickname"]);
+    let col_detail = pick_col(&cols, &["fmessage_detail_buf_", "detail_buf", "extra_buf"]);
+    let col_read = pick_col(&cols, &["is_read_", "is_read"]);
+
+    let str_col = |c: Option<&str>| -> String {
+        match c {
+            Some(n) => format!("COALESCE(CAST([{}] AS TEXT), '')", n),
+            None => "''".into(),
+        }
+    };
+    let int_col = |c: Option<&str>| -> String {
+        match c {
+            Some(n) => format!("COALESCE([{}], 0)", n),
+            None => "0".into(),
+        }
+    };
+    let blob_col = match col_detail {
+        Some(n) => format!(
+            "CASE WHEN typeof([{}]) = 'blob' AND length([{}]) <= 65536 THEN [{}] END",
+            n, n, n
+        ),
+        None => "NULL".into(),
+    };
+    let order_by = match col_ts {
+        Some(n) => format!("ORDER BY [{}] DESC", n),
+        None => "ORDER BY rowid DESC".into(),
+    };
+
+    let sql = format!(
+        "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM [{}] {} LIMIT 1000",
+        str_col(col_user),
+        int_col(col_ts),
+        int_col(col_sender),
+        int_col(col_type),
+        int_col(col_scene),
+        str_col(col_content),
+        str_col(col_remark),
+        str_col(col_nick),
+        int_col(col_read),
+        blob_col,
+        tname,
+        order_by,
+    );
+
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return json!({
+            "count": 0,
+            "friend_requests": [],
+        });
+    };
+
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0).unwrap_or_default(),
+            r.get::<_, i64>(1).unwrap_or(0),
+            r.get::<_, i64>(2).unwrap_or(0),
+            r.get::<_, i64>(3).unwrap_or(0),
+            r.get::<_, i64>(4).unwrap_or(0),
+            r.get::<_, String>(5).unwrap_or_default(),
+            r.get::<_, String>(6).unwrap_or_default(),
+            r.get::<_, String>(7).unwrap_or_default(),
+            r.get::<_, i64>(8).unwrap_or(0),
+            r.get::<_, Option<Vec<u8>>>(9).unwrap_or(None),
+        ))
+    }) else {
+        return json!({
+            "count": 0,
+            "friend_requests": [],
+        });
+    };
+
+    let mut out: Vec<Value> = Vec::new();
+    for row in rows.flatten() {
+        let (uname, raw_ts, is_sender, type_code_val, scene, content_raw, remark, nick, is_read, detail_blob) =
+            row;
+        let ts = normalize_epoch_secs(raw_ts);
+        if let Some(s) = since {
+            if ts > 0 && ts < s {
+                continue;
+            }
+        }
+        if let Some(u) = until {
+            if ts > 0 && ts > u {
+                continue;
+            }
+        }
+
+        let dir = if is_sender != 0 { "outgoing" } else { "incoming" };
+        if let Some(ref df) = dir_filter {
+            if df != dir {
+                continue;
+            }
+        }
+
+        let trimmed_content = content_raw.trim();
+        let xml_greeting = if trimmed_content.starts_with('<') {
+            extract_xml_attr(trimmed_content, "content")
+        } else {
+            None
+        };
+        let xml_nick = if nick.trim().is_empty() && trimmed_content.starts_with('<') {
+            extract_xml_attr(trimmed_content, "fromnickname").unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let eff_nick = if !nick.trim().is_empty() {
+            nick.trim()
+        } else {
+            xml_nick.trim()
+        };
+
+        let greeting = if let Some(xg) = xml_greeting {
+            xg
+        } else if !trimmed_content.is_empty() && !trimmed_content.starts_with('<') {
+            trimmed_content.to_string()
+        } else {
+            detail_blob
+                .as_deref()
+                .and_then(super::packed::extract_fmessage_detail_text)
+                .unwrap_or_default()
+        };
+
+        let display = names_map
+            .get(&uname)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if !remark.trim().is_empty() {
+                    Some(remark.trim().to_string())
+                } else if !eff_nick.is_empty() {
+                    Some(eff_nick.to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| uname.clone());
+        let source = friend_request_source_label(scene);
+
+        if let Some(ref ql) = q_lower {
+            let hay = format!("{} {} {} {} {} {}", display, uname, eff_nick, remark, greeting, source)
+                .to_lowercase();
+            if !hay.contains(ql) {
+                continue;
+            }
+        }
+
+        let mut item = json!({
+            "username": uname,
+            "name": display,
+            "direction": dir,
+            "timestamp": ts,
+            "time": if ts > 0 { fmt_time(ts, "%Y-%m-%d %H:%M") } else { String::new() },
+            "greeting": greeting,
+            "scene": scene,
+            "source": source,
+            "type_code": type_code_val,
+            "is_read": is_read != 0,
+        });
+        if !eff_nick.is_empty() {
+            item["nickname"] = json!(eff_nick);
+        }
+        if !remark.trim().is_empty() {
+            item["remark"] = json!(remark.trim());
+        }
+        out.push(item);
+        if out.len() >= limit {
+            break;
+        }
+    }
+
+    json!({
+        "count": out.len(),
+        "friend_requests": out,
+    })
+}
+
+/// `wx friend-requests`: read friend requests from `general/general.db` (`FMessageTable`).
+pub async fn q_friend_requests(
+    db: &DbCache,
+    names: &Names,
+    direction: Option<String>,
+    query: Option<String>,
+    since: Option<i64>,
+    until: Option<i64>,
+    limit: usize,
+) -> Result<Value> {
+    let conn_opt = match db.open_query_conn("general/general.db").await? {
+        Some(c) => Some(c),
+        None => db.open_query_conn("general.db").await?,
+    };
+    let Some((conn, _)) = conn_opt else {
+        return Ok(json!({
+            "count": 0,
+            "friend_requests": [],
+            "note": "未找到 general/general.db 或缺少对应密钥（若存在该库，请先运行 `wx key extract` 补全密钥）",
+        }));
+    };
+
+    let names_map = names.map.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        query_friend_requests_conn(
+            &conn,
+            &names_map,
+            direction.as_deref(),
+            query.as_deref(),
+            since,
+            until,
+            limit,
+        )
+    })
+    .await
+    .context("friend_requests query task join failed")?;
+
+    Ok(res)
+}
+
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{}>", tag);
     let close = format!("</{}>", tag);
@@ -1506,5 +2293,157 @@ mod tests {
         assert_eq!(fx["kind"], "file");
         assert_eq!(fx["file_name"], "季度汇报.pdf");
         assert_eq!(fx["size_bytes"], 204800);
+    }
+
+    #[test]
+    fn queries_solitaires_from_per_group_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        let room = "12345@chatroom";
+        let md5_hex = format!("{:x}", md5::compute(room.as_bytes()));
+        let tname = format!("Solitaire_{}", md5_hex);
+        conn.execute_batch(&format!(
+            "CREATE TABLE [{tname}] (
+                sid TEXT,
+                active_time INTEGER,
+                header TEXT,
+                content TEXT,
+                footer TEXT,
+                creator TEXT
+            );
+            CREATE TABLE [SolitaireValid_{md5_hex}] (sid TEXT);
+            INSERT INTO [{tname}] VALUES (
+                's_1', 1735400000, '#接龙 周五聚餐报名', '1. 张三\n2. 李四', '周四截止', 'wxid_alice'
+            );
+            INSERT INTO [{tname}] VALUES (
+                's_2', 1735500000, '#接龙 羽毛球接龙', '1. 王五', '', 'wxid_bob'
+            );"
+        ))
+        .unwrap();
+
+        let mut names_map = HashMap::new();
+        names_map.insert(room.to_string(), "周末活动群".to_string());
+        names_map.insert("wxid_alice".to_string(), "Alice".to_string());
+        let mut md5_map = HashMap::new();
+        md5_map.insert(md5_hex, room.to_string());
+
+        let all = query_solitaires_conn(&conn, &names_map, &md5_map, None, None, None, None, 10);
+        assert_eq!(all["count"], 2);
+        assert_eq!(all["solitaires"][0]["sid"], "s_2");
+        assert_eq!(all["solitaires"][1]["chat"], "周末活动群");
+        assert_eq!(all["solitaires"][1]["creator"], "Alice");
+        assert_eq!(all["solitaires"][1]["item_count"], 2);
+
+        let filtered = query_solitaires_conn(
+            &conn,
+            &names_map,
+            &md5_map,
+            Some(room),
+            Some("聚餐"),
+            None,
+            None,
+            10,
+        );
+        assert_eq!(filtered["count"], 1);
+        assert_eq!(filtered["solitaires"][0]["sid"], "s_1");
+    }
+
+    #[test]
+    fn queries_friend_requests_with_protobuf_detail_fallback() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE FMessageTable (
+                user_name_ TEXT,
+                timestamp_ INTEGER,
+                is_sender_ INTEGER,
+                type_ INTEGER,
+                scene_ INTEGER,
+                content_ TEXT,
+                remark_ TEXT,
+                nick_name_ TEXT,
+                is_read_ INTEGER,
+                fmessage_detail_buf_ BLOB
+            );",
+        )
+        .unwrap();
+
+        // Row 1: plain text content_
+        conn.execute(
+            "INSERT INTO FMessageTable VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+            rusqlite::params![
+                "wxid_req1",
+                1735400000i64,
+                0i64,
+                1i64,
+                14i64,
+                "你好，同在 Rust 群",
+                "",
+                "小明",
+                0i64
+            ],
+        )
+        .unwrap();
+
+        // Row 2: empty content_, verification text packed in protobuf 1.2
+        let detail_inner = encode_len_field(2, "我是会议上加你的王总".as_bytes());
+        let detail_blob = encode_len_field(1, &detail_inner);
+        conn.execute(
+            "INSERT INTO FMessageTable VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                "wxid_req2",
+                1735500000i64,
+                1i64,
+                2i64,
+                30i64,
+                "",
+                "王总",
+                "Wang",
+                1i64,
+                detail_blob
+            ],
+        )
+        .unwrap();
+
+        let names_map = HashMap::new();
+        let all = query_friend_requests_conn(&conn, &names_map, None, None, None, None, 20);
+        assert_eq!(all["count"], 2);
+        assert_eq!(all["friend_requests"][0]["username"], "wxid_req2");
+        assert_eq!(all["friend_requests"][0]["direction"], "outgoing");
+        assert_eq!(all["friend_requests"][0]["source"], "qr_code");
+        assert_eq!(all["friend_requests"][0]["greeting"], "我是会议上加你的王总");
+        assert_eq!(all["friend_requests"][1]["direction"], "incoming");
+        assert_eq!(all["friend_requests"][1]["source"], "group_chat");
+
+        let incoming = query_friend_requests_conn(
+            &conn,
+            &names_map,
+            Some("incoming"),
+            Some("Rust"),
+            None,
+            None,
+            20,
+        );
+        assert_eq!(incoming["count"], 1);
+        assert_eq!(incoming["friend_requests"][0]["username"], "wxid_req1");
+
+        // Row 3: XML-encoded content_ with fromnickname fallback
+        conn.execute(
+            "INSERT INTO FMessageTable VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+            rusqlite::params![
+                "wxid_req3",
+                1735600000i64,
+                0i64,
+                1i64,
+                3i64,
+                "<msg fromnickname=\"老李\" content=\"你好，加个好友\" />",
+                "",
+                "",
+                0i64
+            ],
+        )
+        .unwrap();
+        let with_xml = query_friend_requests_conn(&conn, &names_map, Some("incoming"), None, None, None, 20);
+        assert_eq!(with_xml["count"], 2);
+        assert_eq!(with_xml["friend_requests"][0]["name"], "老李");
+        assert_eq!(with_xml["friend_requests"][0]["greeting"], "你好，加个好友");
     }
 }

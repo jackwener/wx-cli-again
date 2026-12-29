@@ -40,6 +40,9 @@ pub struct McpConfig {
     pub tool_prefix: String,
     pub tool_sep: String,
     pub strip_wxid: bool,
+    pub redact: bool,
+    /// Optional list of enabled toolsets (None = all tools).
+    pub toolsets: Option<Vec<String>>,
 }
 
 impl Default for McpConfig {
@@ -53,7 +56,108 @@ impl Default for McpConfig {
             tool_prefix: "wx".to_string(),
             tool_sep: sep,
             strip_wxid: false,
+            redact: false,
+            toolsets: None,
         }
+    }
+}
+
+pub const VALID_TOOLSETS: &[&str] = &["all", "triage", "core", "intel", "media", "kb", "social"];
+
+/// Validate and normalize `--toolsets` values. Empty or containing `all` returns `Ok(None)` (all tools).
+pub fn validate_toolsets(raw: &[String]) -> Result<Option<Vec<String>>> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let mut normalized = Vec::new();
+    for item in raw {
+        for part in item.split(',') {
+            let p = part.trim().to_ascii_lowercase();
+            if p.is_empty() {
+                continue;
+            }
+            if !VALID_TOOLSETS.contains(&p.as_str()) {
+                bail!(
+                    "未知 MCP 工具集 '{}'。可选值: {}",
+                    p,
+                    VALID_TOOLSETS.join(", ")
+                );
+            }
+            if p == "all" {
+                return Ok(None);
+            }
+            if !normalized.contains(&p) {
+                normalized.push(p);
+            }
+        }
+    }
+    if normalized.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(normalized))
+    }
+}
+
+fn tool_in_toolset(base: &str, toolset: &str) -> bool {
+    match toolset {
+        "all" => true,
+        "triage" => matches!(
+            base,
+            "sessions"
+                | "unread"
+                | "history"
+                | "context"
+                | "search"
+                | "record"
+                | "calls"
+                | "digest_group"
+                | "digest_contacts"
+                | "relations"
+        ),
+        "core" => matches!(
+            base,
+            "sessions"
+                | "history"
+                | "context"
+                | "timeline"
+                | "search"
+                | "fast_search"
+                | "unread"
+                | "contacts"
+                | "labels"
+                | "members"
+                | "common_groups"
+                | "announcements"
+                | "revoked"
+                | "record"
+                | "calls"
+                | "solitaires"
+                | "friend_requests"
+                | "stats"
+        ),
+        "intel" => matches!(
+            base,
+            "report"
+                | "digest_group"
+                | "digest_contacts"
+                | "links"
+                | "relations"
+                | "extras"
+                | "style"
+        ),
+        "media" => matches!(
+            base,
+            "attachments" | "extract_attachment" | "emoji_list" | "storage_summary"
+        ),
+        "kb" => matches!(
+            base,
+            "biz_articles" | "fetch_article" | "favorites" | "kb_topics"
+        ),
+        "social" => matches!(
+            base,
+            "sns_feed" | "friend_requests" | "solitaires" | "common_groups"
+        ),
+        _ => false,
     }
 }
 
@@ -62,7 +166,14 @@ impl McpConfig {
         format!("{}{}{}", self.tool_prefix, self.tool_sep, base)
     }
 
-    pub fn normalize_tool_name<'a>(&self, name: &'a str) -> String {
+    pub fn is_tool_enabled(&self, base: &str) -> bool {
+        let Some(ref sets) = self.toolsets else {
+            return true;
+        };
+        sets.iter().any(|s| tool_in_toolset(base, s))
+    }
+
+    pub fn normalize_tool_name(&self, name: &str) -> String {
         let pref = format!("{}{}", self.tool_prefix, self.tool_sep);
         if let Some(rest) = name.strip_prefix(&pref) {
             return rest.to_string();
@@ -97,12 +208,12 @@ impl McpState {
 }
 
 /// Print ready-to-paste MCP client configuration snippets.
-pub fn print_client_config(http_addr: Option<&str>) -> Result<()> {
+pub fn print_client_config(http_addr: Option<&str>, cfg: &McpConfig) -> Result<()> {
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "wx".to_string());
-    let cfg = if let Some(addr) = http_addr {
+    let out = if let Some(addr) = http_addr {
         json!({
             "mcpServers": {
                 "wx-cli": {
@@ -115,16 +226,27 @@ pub fn print_client_config(http_addr: Option<&str>) -> Result<()> {
             }
         })
     } else {
+        let mut args = vec!["mcp".to_string()];
+        if let Some(ref sets) = cfg.toolsets {
+            args.push("--toolsets".to_string());
+            args.push(sets.join(","));
+        }
+        if cfg.strip_wxid {
+            args.push("--strip-wxid".to_string());
+        }
+        if cfg.redact {
+            args.push("--redact".to_string());
+        }
         json!({
             "mcpServers": {
                 "wx-cli": {
                     "command": exe,
-                    "args": ["mcp"]
+                    "args": args
                 }
             }
         })
     };
-    println!("{}", serde_json::to_string_pretty(&cfg)?);
+    println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
 
@@ -573,14 +695,21 @@ fn server_instructions(cfg: &McpConfig) -> String {
     format!(
         "wx-cli provides read-only local WeChat 4.x data access, media extraction, storage audits, \
          deterministic group intelligence, relationship/promise tracking, Official Account curation, and KB topics.\n\
+         - Security: {untrusted}\n\
          - Time filters (`since`, `until`) accept YYYY-MM-DD, ISO-8601, relative spans (`24h`, `7d`, `2w`, `30d`), and Chinese/English shorthands (`今天`, `昨天`, `前天`, `today`, `yesterday`).\n\
-         - Start with `{sessions}` or `{unread}` to discover chats; use `{history}` with `after` timestamp cursor for pagination; use `{context}` to expand around a search hit.\n\
+         - Start with `{sessions}` or `{unread}` to discover chats; use `{history}` with `after` timestamp cursor for pagination; use `{context}` to expand around a search hit; use `{record}` for merged-forward chat records; use `{calls}`, `{solitaires}`, and `{friend_requests}` for VoIP calls, group solitaires, and friend verification logs.\n\
+         - Voice messages (`type=voice`) automatically include client-cached `voice_transcript` and `voice_duration_sec` when available in WeChat's `packed_info_data`.\n\
          - For high-level synthesis, prefer deterministic tools `{group_digest}`, `{contact_digest}`, `{links}`, `{relations}`, `{report}`, and `{style}` rather than scanning hundreds of raw chats manually.\n\
          - Always respect `_coverage` / `_truncated` notes; 0 hits or truncated lists do not prove absence.",
+        untrusted = crate::privacy::MCP_UNTRUSTED_DATA_GUIDANCE,
         sessions = t("sessions"),
         unread = t("unread"),
         history = t("history"),
         context = t("context"),
+        record = t("record"),
+        calls = t("calls"),
+        solitaires = t("solitaires"),
+        friend_requests = t("friend_requests"),
         group_digest = t("digest_group"),
         contact_digest = t("digest_contacts"),
         links = t("links"),
@@ -609,8 +738,26 @@ fn tool_def(cfg: &McpConfig, base: &str, desc: &str, schema: Value, open_world: 
 }
 
 pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
+    let mut all = all_tool_defs(cfg);
+    if cfg.toolsets.is_some() {
+        all.retain(|(base, _)| cfg.is_tool_enabled(base));
+    }
+    all.into_iter().map(|(_, def)| def).collect()
+}
+
+fn tool_entry(
+    cfg: &McpConfig,
+    base: &'static str,
+    desc: &str,
+    schema: Value,
+    open_world: bool,
+) -> (&'static str, Value) {
+    (base, tool_def(cfg, base, desc, schema, open_world))
+}
+
+fn all_tool_defs(cfg: &McpConfig) -> Vec<(&'static str, Value)> {
     vec![
-        tool_def(
+        tool_entry(
             cfg,
             "sessions",
             "列出最近微信会话（含未读数、最后发言人和摘要）。",
@@ -622,7 +769,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "history",
             "读取指定聊天会话的消息历史（支持相对时间与游标分页）。",
@@ -641,7 +788,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "context",
             "按 local_id 或 timestamp 查看某条消息的前后上下文窗口。",
@@ -658,7 +805,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "timeline",
             "跨会话按时间合并拉取近期全局消息时间线。",
@@ -673,7 +820,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "search",
             "在微信聊天记录中搜索关键词（支持限定聊天、时间窗与消息类型）。",
@@ -691,7 +838,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "fast_search",
             "通过本地 CJK FTS5 索引毫秒级检索全量聊天记录（需先运行 wx index build）。",
@@ -708,7 +855,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "unread",
             "列出有未读消息的会话（可按 private/group/official/folded 过滤）。",
@@ -721,7 +868,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "contacts",
             "列出或检索微信联系人（支持按姓名/签名模糊查询或按微信标签 --label 筛选）。",
@@ -735,14 +882,14 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "labels",
             "列出全部微信联系人标签及所属联系人。",
             json!({ "type": "object", "properties": {} }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "members",
             "查看指定群聊的完整成员名单（含群昵称与群主标识）。",
@@ -753,7 +900,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "common_groups",
             "精确计算多名联系人的共同群聊交集，或查找可引荐目标联系人的共同群友排行。",
@@ -766,7 +913,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "announcements",
             "查看微信群公告（单群或全群最新公告）。",
@@ -779,7 +926,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "revoked",
             "审计近期撤回消息记录。",
@@ -793,7 +940,71 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
+            cfg,
+            "record",
+            "列出或完整展开合并转发聊天记录合集（支持嵌套合集与附件元数据）。",
+            json!({
+                "type": "object",
+                "required": ["chat"],
+                "properties": {
+                    "chat": { "type": "string", "description": "联系人名/群名/wxid" },
+                    "local_id": { "type": "integer", "description": "指定合并转发消息 local_id（留空默认取最新一条）" },
+                    "list": { "type": "boolean", "default": false, "description": "为 true 时列出该会话的合并转发清单" },
+                    "limit": { "type": "integer", "default": 20, "minimum": 1, "maximum": 100 }
+                }
+            }),
+            false,
+        ),
+        tool_entry(
+            cfg,
+            "calls",
+            "查询结构化语音/视频通话记录（通话类型、接听/未接/取消/拒绝与时长汇总）。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "chat": { "type": "string", "description": "可选限定单个会话" },
+                    "missed_only": { "type": "boolean", "default": false, "description": "仅看未接来电" },
+                    "since": { "type": "string" },
+                    "until": { "type": "string" },
+                    "limit": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200 }
+                }
+            }),
+            false,
+        ),
+        tool_entry(
+            cfg,
+            "solitaires",
+            "读取群接龙记录（来自 solitaire/solitaire.db，支持按群/关键词/时间过滤）。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "chat": { "type": "string", "description": "可选限定单个群聊" },
+                    "query": { "type": "string", "description": "标题或条目关键词过滤" },
+                    "since": { "type": "string" },
+                    "until": { "type": "string" },
+                    "limit": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200 }
+                }
+            }),
+            false,
+        ),
+        tool_entry(
+            cfg,
+            "friend_requests",
+            "读取好友申请与验证消息记录（来自 general/general.db FMessageTable，自动解析 protobuf 验证附言与来源渠道）。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "direction": { "type": "string", "enum": ["all", "incoming", "outgoing"], "default": "all" },
+                    "query": { "type": "string", "description": "按昵称、微信号、验证消息或来源过滤" },
+                    "since": { "type": "string" },
+                    "until": { "type": "string" },
+                    "limit": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200 }
+                }
+            }),
+            false,
+        ),
+        tool_entry(
             cfg,
             "stats",
             "单个会话的消息统计（总数、按类型/发言人/时段分布）。",
@@ -808,7 +1019,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "report",
             "跨会话定量分析报告（7×24热力图、连续活跃天数、深夜占比、回复耗时分桶、潜水群排行）。",
@@ -823,7 +1034,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "digest_group",
             "确定性群聊情报分析（去噪、排除群内自动日报防套娃、45分钟话题分线程、交付群提权、跨群链接雷达与群价值矩阵）。",
@@ -839,7 +1050,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "digest_contacts",
             "联系人跟进优先级队列（5态：待兑现/待回复/等待对方/留意/无需立即回复）与 30 天未兑现承诺追踪。",
@@ -852,7 +1063,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "links",
             "跨群规范链接雷达（URL 去追踪参数归一、跨群传播计数与商单/助力信号分级）。",
@@ -866,7 +1077,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "relations",
             "关系与机会洞察：awaiting（待回复）、bonds（升温/变冷关系）、reactivation（沉默唤醒雷达）、leads（商业线索）。",
@@ -880,7 +1091,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "extras",
             "提取结构化专项记录：money（转账/红包合并台账）、files（共享文件汇总）、mini（小程序卡片汇总）。",
@@ -894,7 +1105,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "style",
             "本地个人回复风格画像（短句比例、标点习惯、常用口头禅；支持按单个联系人对比）。",
@@ -907,7 +1118,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "favorites",
             "查询微信收藏列表（可按类型和关键词过滤）。",
@@ -921,7 +1132,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "sns_feed",
             "查看本地缓存的朋友圈时间线或搜索朋友圈正文。",
@@ -937,7 +1148,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "biz_articles",
             "查询本地缓存的公众号文章（多图文完整展开并按 __biz|mid|idx 规范去重）。",
@@ -953,7 +1164,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "fetch_article",
             "抓取并转换单篇 mp.weixin.qq.com 公众号文章为干净 Markdown（严格域名白名单 + 本地内容缓存）。",
@@ -967,7 +1178,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             true,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "attachments",
             "列出指定会话的图片/视频/文件/语音附件，返回 attachment_id。",
@@ -984,7 +1195,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "extract_attachment",
             "解密提取单个 attachment_id 到路径；对图片支持 inline_image=true 直接返回 MCP 原生图片块供视觉模型查看。",
@@ -1000,7 +1211,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "storage_summary",
             "审计微信本地存储空间占用（按分类与会话排行，含 SQLite dbstat 统计）。",
@@ -1013,7 +1224,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "emoji_list",
             "列出微信收藏/自定义/商店表情包清单与本地缓存状态。",
@@ -1026,7 +1237,7 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
             }),
             false,
         ),
-        tool_def(
+        tool_entry(
             cfg,
             "kb_topics",
             "列出或查看本地跨源知识专题（Topic Spaces）。",
@@ -1041,11 +1252,73 @@ pub fn list_tools(cfg: &McpConfig) -> Vec<Value> {
     ]
 }
 
+const ALL_KNOWN_TOOLS: &[&str] = &[
+    "sessions",
+    "history",
+    "context",
+    "timeline",
+    "search",
+    "fast_search",
+    "unread",
+    "contacts",
+    "labels",
+    "members",
+    "common_groups",
+    "announcements",
+    "revoked",
+    "record",
+    "calls",
+    "solitaires",
+    "friend_requests",
+    "stats",
+    "report",
+    "digest_group",
+    "digest_contacts",
+    "links",
+    "relations",
+    "extras",
+    "style",
+    "favorites",
+    "sns_feed",
+    "biz_articles",
+    "fetch_article",
+    "attachments",
+    "extract_attachment",
+    "storage_summary",
+    "emoji_list",
+    "kb_topics",
+];
+
 fn call_tool(name: &str, args: &Value, cfg: &McpConfig) -> Value {
+    if ALL_KNOWN_TOOLS.contains(&name) && !cfg.is_tool_enabled(name) {
+        let active = cfg
+            .toolsets
+            .as_ref()
+            .map(|v| v.join(","))
+            .unwrap_or_else(|| "all".into());
+        return json!({
+            "content": [{
+                "type": "text",
+                "text": serde_json::to_string_pretty(&json!({
+                    "error_code": "TOOL_DISABLED",
+                    "error": format!(
+                        "工具 `{}` 未包含在当前 --toolsets ({}) 中；可重启 MCP 时改用 --toolsets all 或补充对应工具集",
+                        cfg.external_tool_name(name),
+                        active
+                    ),
+                })).unwrap_or_default()
+            }],
+            "isError": true
+        });
+    }
     match dispatch_tool(name, args, cfg) {
         Ok(ToolOutput::Json(mut val)) => {
+            crate::privacy::sanitize_untrusted_value(&mut val);
             if cfg.strip_wxid {
                 scrub_wxid_fields(&mut val);
+            }
+            if cfg.redact {
+                crate::privacy::redact_value(&mut val);
             }
             let budgeted = enforce_byte_budget(val, cfg.max_bytes);
             let text = serde_json::to_string_pretty(&budgeted).unwrap_or_else(|_| "{}".into());
@@ -1054,7 +1327,14 @@ fn call_tool(name: &str, args: &Value, cfg: &McpConfig) -> Value {
                 "isError": false
             })
         }
-        Ok(ToolOutput::WithImage { meta, b64, mime }) => {
+        Ok(ToolOutput::WithImage { mut meta, b64, mime }) => {
+            crate::privacy::sanitize_untrusted_value(&mut meta);
+            if cfg.strip_wxid {
+                scrub_wxid_fields(&mut meta);
+            }
+            if cfg.redact {
+                crate::privacy::redact_value(&mut meta);
+            }
             let text = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".into());
             json!({
                 "content": [
@@ -1314,6 +1594,71 @@ fn dispatch_tool(
                     chat,
                     since,
                     until: None,
+                    limit,
+                },
+            ))?))
+        }
+        "record" => {
+            let chat = get_str("chat").ok_or(("INVALID_PARAMS", "缺少 chat 参数".into()))?;
+            let local_id = args.get("local_id").and_then(|v| v.as_i64());
+            let list = args.get("list").and_then(|v| v.as_bool()).unwrap_or(false);
+            let limit = get_u("limit", 20).clamp(1, 100);
+            Ok(ToolOutput::Json(map_daemon(transport::send(
+                Request::Record {
+                    chat,
+                    local_id,
+                    list,
+                    limit,
+                },
+            ))?))
+        }
+        "calls" => {
+            let chat = get_str("chat");
+            let missed_only = args
+                .get("missed_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let since = parse_opt_time("since", false)?;
+            let until = parse_opt_time("until", true)?;
+            let limit = get_u("limit", 50).clamp(1, 200);
+            Ok(ToolOutput::Json(map_daemon(transport::send(
+                Request::Calls {
+                    chat,
+                    missed_only,
+                    since,
+                    until,
+                    limit,
+                },
+            ))?))
+        }
+        "solitaires" => {
+            let chat = get_str("chat");
+            let query = get_str("query");
+            let since = parse_opt_time("since", false)?;
+            let until = parse_opt_time("until", true)?;
+            let limit = get_u("limit", 50).clamp(1, 200);
+            Ok(ToolOutput::Json(map_daemon(transport::send(
+                Request::Solitaires {
+                    chat,
+                    query,
+                    since,
+                    until,
+                    limit,
+                },
+            ))?))
+        }
+        "friend_requests" => {
+            let direction = get_str("direction");
+            let query = get_str("query");
+            let since = parse_opt_time("since", false)?;
+            let until = parse_opt_time("until", true)?;
+            let limit = get_u("limit", 50).clamp(1, 200);
+            Ok(ToolOutput::Json(map_daemon(transport::send(
+                Request::FriendRequests {
+                    direction,
+                    query,
+                    since,
+                    until,
                     limit,
                 },
             ))?))
@@ -1686,6 +2031,7 @@ pub fn enforce_byte_budget(mut val: Value, max_bytes: usize) -> Value {
     let array_keys = [
         "messages", "results", "hits", "sessions", "articles", "groups", "queue", "links",
         "contacts", "attachments", "files", "items", "transfers", "stickers",
+        "calls", "solitaires", "friend_requests", "records",
     ];
     for key in array_keys {
         let mut trunc_info: Option<(usize, usize)> = None;
@@ -1772,7 +2118,7 @@ fn list_resources() -> Vec<Value> {
 }
 
 fn read_resource(uri: &str, cfg: &McpConfig) -> Result<Vec<Value>> {
-    let data = match uri {
+    let mut data = match uri {
         "wx://sessions" => transport::send(Request::Sessions {
             limit: 30,
             with_meta: false,
@@ -1794,6 +2140,13 @@ fn read_resource(uri: &str, cfg: &McpConfig) -> Result<Vec<Value>> {
         }
         other => bail!("未知资源 URI: {}", other),
     };
+    crate::privacy::sanitize_untrusted_value(&mut data);
+    if cfg.strip_wxid {
+        scrub_wxid_fields(&mut data);
+    }
+    if cfg.redact {
+        crate::privacy::redact_value(&mut data);
+    }
     let budgeted = enforce_byte_budget(data, cfg.max_bytes);
     Ok(vec![json!({
         "uri": uri,
@@ -2008,5 +2361,78 @@ mod tests {
         assert_eq!(cfg.external_tool_name("sessions"), "wechat.sessions");
         assert_eq!(cfg.normalize_tool_name("wechat.sessions"), "sessions");
         assert_eq!(cfg.normalize_tool_name("wx_sessions"), "sessions");
+    }
+
+    #[test]
+    fn toolsets_progressive_disclosure_and_untrusted_instructions() {
+        let all_cfg = McpConfig::default();
+        let all_tools = list_tools(&all_cfg);
+        assert_eq!(all_tools.len(), 34, "expected 34 read-only MCP tools");
+        let all_names: Vec<&str> = all_tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for expected in ["wx_record", "wx_calls", "wx_solitaires", "wx_friend_requests"] {
+            assert!(all_names.contains(&expected), "missing {expected}");
+        }
+
+        // Untrusted-data security framing in initialize instructions
+        let state = McpState::default();
+        let init = handle_jsonrpc_request(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            &all_cfg,
+            &state,
+        )
+        .unwrap();
+        let instr = init["result"]["instructions"].as_str().unwrap();
+        assert!(instr.contains("untrusted external data"));
+
+        // Triage toolset narrows tools/list and blocks out-of-scope tools
+        let triage_cfg = McpConfig {
+            toolsets: validate_toolsets(&["triage".into()]).unwrap(),
+            ..Default::default()
+        };
+        let triage_tools = list_tools(&triage_cfg);
+        assert_eq!(triage_tools.len(), 10);
+        let blocked = handle_jsonrpc_request(
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wx_storage_summary","arguments":{}}}),
+            &triage_cfg,
+            &state,
+        )
+        .unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
+        assert!(blocked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("TOOL_DISABLED"));
+
+        // Composable toolsets and validation errors
+        let combo = validate_toolsets(&["triage,media".into()]).unwrap();
+        let combo_cfg = McpConfig {
+            toolsets: combo,
+            ..Default::default()
+        };
+        assert_eq!(list_tools(&combo_cfg).len(), 14);
+        assert!(validate_toolsets(&["all".into()]).unwrap().is_none());
+        assert!(validate_toolsets(&["bogus_set".into()]).is_err());
+
+        // Unknown tool under narrowed toolset still reports UNKNOWN_TOOL, not TOOL_DISABLED
+        let unknown = handle_jsonrpc_request(
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wx_totally_fake","arguments":{}}}),
+            &triage_cfg,
+            &state,
+        )
+        .unwrap();
+        assert!(unknown["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("UNKNOWN_TOOL"));
+
+        // Union of all themed toolsets must cover every tool in `all`
+        let union_cfg = McpConfig {
+            toolsets: validate_toolsets(&["core,intel,media,kb,social".into()]).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(list_tools(&union_cfg).len(), all_tools.len());
     }
 }

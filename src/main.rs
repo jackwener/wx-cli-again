@@ -11,6 +11,7 @@ mod ipc;
 mod kb;
 mod mcp;
 mod media;
+mod privacy;
 mod scanner;
 mod storage;
 mod time_parse;

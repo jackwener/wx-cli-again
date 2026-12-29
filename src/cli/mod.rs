@@ -53,6 +53,9 @@ pub struct Cli {
     /// 在 meta 里暴露真实 shard 路径（调试用）
     #[arg(long, global = true, hide = true)]
     debug_source: bool,
+    /// 脱敏输出中的敏感凭据与个人隐私（API Key、Token、URL 凭据、PEM、手机号、邮箱、身份证号）
+    #[arg(long, global = true)]
+    redact: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -85,6 +88,9 @@ enum Commands {
         /// MCP 工具名分隔符（默认 _ 兼容所有客户端；可选 .）
         #[arg(long, default_value = "_", value_parser = ["_", "."])]
         tool_sep: String,
+        /// 渐进式工具集过滤（逗号分隔：all|triage|core|intel|media|kb|social；默认 all 暴露全部 34 个只读工具）
+        #[arg(long, value_delimiter = ',')]
+        toolsets: Vec<String>,
         /// 隐私模式：在返回给远端 LLM 的输出中剥离原始 wxid / username 字段
         #[arg(long)]
         strip_wxid: bool,
@@ -251,6 +257,63 @@ enum Commands {
         /// 可选限定单个会话
         #[arg(long)]
         chat: Option<String>,
+        /// 起始时间
+        #[arg(long)]
+        since: Option<String>,
+        /// 结束时间
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查询结构化语音/视频通话记录（类型、接听/未接状态、时长汇总）
+    Calls {
+        /// 可选限定单个会话
+        #[arg(long)]
+        chat: Option<String>,
+        /// 仅看未接来电
+        #[arg(long)]
+        missed: bool,
+        /// 起始时间（YYYY-MM-DD / 7d / 24h / 今天 / 昨天）
+        #[arg(long)]
+        since: Option<String>,
+        /// 结束时间
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查询群接龙记录（读取 solitaire/solitaire.db）
+    Solitaires {
+        /// 可选限定单个群聊
+        #[arg(long)]
+        chat: Option<String>,
+        /// 按标题/内容关键词过滤
+        #[arg(short = 'q', long)]
+        query: Option<String>,
+        /// 起始时间
+        #[arg(long)]
+        since: Option<String>,
+        /// 结束时间
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查询好友申请与验证记录（读取 general/general.db FMessageTable）
+    FriendRequests {
+        /// 方向过滤：all | incoming | outgoing
+        #[arg(long, value_parser = ["all", "incoming", "outgoing"])]
+        direction: Option<String>,
+        /// 按昵称、微信号、验证消息或来源过滤
+        #[arg(short = 'q', long)]
+        query: Option<String>,
         /// 起始时间
         #[arg(long)]
         since: Option<String>,
@@ -574,12 +637,26 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 实时监听新消息（轮询 session.db；支持 --jsonl 逐行 JSON 流）
+    /// 实时监听新消息（Linux inotify / macOS kqueue 事件驱动，自动回退轮询；支持过滤与纯只读撤回缓存）
     Watch {
         #[arg(long, default_value = "1500")]
         interval: u64,
         #[arg(short = 'n', long, default_value = "50")]
         limit: usize,
+        /// 仅监听指定会话（可多次传入，支持名称模糊匹配或精确 username）
+        #[arg(long = "chat", value_name = "CHAT")]
+        chats: Vec<String>,
+        /// 按会话类型过滤（逗号分隔：all|private|group|official）
+        #[arg(
+            long,
+            value_name = "TYPES",
+            value_delimiter = ',',
+            value_parser = ["all", "private", "group", "official"]
+        )]
+        filter: Vec<String>,
+        /// 纯只读本地缓存近期消息到 ~/.wx-cli/recall_archive.jsonl，收到撤回事件时自动附带候选原文
+        #[arg(long)]
+        archive_recalls: bool,
         #[arg(long)]
         json: bool,
         /// 逐条输出单行 JSONL（适合管道 / Agent 消费）
@@ -1183,10 +1260,13 @@ fn classify_cli_error(msg: &str) -> (&'static str, Option<&'static str>) {
 fn dispatch(cli: Cli) -> Result<()> {
     let base_with_meta = cli.with_meta;
     let base_debug_source = cli.debug_source;
+    let base_redact = cli.redact;
+    output::set_global_redact(base_redact);
     let mk_opts = |json: bool| OutputOpts {
         json,
         with_meta: base_with_meta,
         debug_source: base_debug_source,
+        redact: base_redact,
     };
 
     match cli.command {
@@ -1200,6 +1280,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             max_bytes,
             tool_prefix,
             tool_sep,
+            toolsets,
             strip_wxid,
             config,
         } => extended::cmd_mcp(
@@ -1208,7 +1289,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             max_bytes,
             tool_prefix,
             tool_sep,
+            toolsets,
             strip_wxid,
+            base_redact,
             config,
         ),
         Commands::Sessions { limit, json } => sessions::cmd_sessions(limit, mk_opts(json)),
@@ -1309,6 +1392,30 @@ fn dispatch(cli: Cli) -> Result<()> {
             limit,
             json,
         } => extended::cmd_revoked(chat, since, until, limit, json),
+        Commands::Calls {
+            chat,
+            missed,
+            since,
+            until,
+            limit,
+            json,
+        } => extended::cmd_calls(chat, missed, since, until, limit, json),
+        Commands::Solitaires {
+            chat,
+            query,
+            since,
+            until,
+            limit,
+            json,
+        } => extended::cmd_solitaires(chat, query, since, until, limit, json),
+        Commands::FriendRequests {
+            direction,
+            query,
+            since,
+            until,
+            limit,
+            json,
+        } => extended::cmd_friend_requests(direction, query, since, until, limit, json),
         Commands::Export {
             chat,
             since,
@@ -1677,18 +1784,25 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Watch {
             interval,
             limit,
+            chats,
+            filter,
+            archive_recalls,
             json,
             jsonl,
-        } => watch::cmd_watch(
-            interval,
+        } => watch::cmd_watch(watch::WatchOpts {
+            interval_ms: interval,
             limit,
             jsonl,
-            OutputOpts {
+            chats,
+            filter,
+            archive_recalls,
+            output: OutputOpts {
                 json,
                 with_meta: false,
                 debug_source: false,
+                redact: base_redact,
             },
-        ),
+        }),
         Commands::Media { action } => match action {
             MediaAction::Voice {
                 svr_id,
@@ -1799,8 +1913,14 @@ mod clap_msg_type_wiring_tests {
     fn new_cli_subcommands_parse_cleanly() {
         for argv in [
             vec!["wx", "mcp", "--config"],
+            vec!["wx", "mcp", "--toolsets", "triage,media", "--redact", "--config"],
             vec!["wx", "mcp", "--http", "127.0.0.1:8790", "--token", "0123456789abcdef01234567"],
             vec!["wx", "watch", "--jsonl"],
+            vec!["wx", "watch", "--chat", "产品群", "--filter", "group,private", "--archive-recalls", "--redact", "--jsonl"],
+            vec!["wx", "calls", "--missed", "--since", "7d", "--json"],
+            vec!["wx", "solitaires", "--chat", "活动群", "-q", "聚餐"],
+            vec!["wx", "friend-requests", "--direction", "incoming", "--redact"],
+            vec!["wx", "history", "Alice", "--redact"],
             vec!["wx", "labels", "--json"],
             vec!["wx", "common-groups", "Alice", "Bob"],
             vec!["wx", "common-groups", "--intro", "Alice"],

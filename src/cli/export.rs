@@ -71,8 +71,11 @@ pub fn cmd_export(
         debug_source,
     };
 
-    let resp = transport::send(req)?;
+    let mut resp = transport::send(req)?;
     emit_warnings(&resp.data);
+    if opts.should_redact() {
+        crate::privacy::redact_value(&mut resp.data);
+    }
     let mut messages = resp.data["messages"]
         .as_array()
         .cloned()

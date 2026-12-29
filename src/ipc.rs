@@ -114,6 +114,45 @@ pub enum Request {
         #[serde(default = "default_limit_50")]
         limit: usize,
     },
+    /// 语音/视频通话记录（local_type == 50）
+    Calls {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        missed_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 群接龙记录（solitaire/solitaire.db）
+    Solitaires {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
+    /// 好友申请与验证记录（general/general.db FMessageTable）
+    FriendRequests {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default = "default_limit_50")]
+        limit: usize,
+    },
     /// 批量拉取多会话消息（供群聊情报/关系分析/知识库等一次性读取）
     BatchHistory {
         #[serde(default, skip_serializing_if = "Option::is_none")]

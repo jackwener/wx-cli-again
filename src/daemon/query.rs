@@ -1771,11 +1771,12 @@ fn query_messages_conn_with_owner(
         format!("WHERE {}", clauses.join(" AND "))
     };
 
+    let packed_expr = super::packed::voice_packed_select_expr(conn, table);
     let sql = format!(
         "SELECT local_id, local_type, create_time, real_sender_id,
-                message_content, WCDB_CT_message_content
+                message_content, WCDB_CT_message_content, {}
          FROM [{}] {} ORDER BY create_time DESC LIMIT ? OFFSET ?",
-        table, where_clause
+        packed_expr, table, where_clause
     );
 
     params.push(Box::new(limit as i64));
@@ -1791,17 +1792,25 @@ fn query_messages_conn_with_owner(
             row.get::<_, i64>(3)?,
             get_content_bytes(row, 4),
             row.get::<_, i64>(5).unwrap_or(0),
+            row.get::<_, Option<Vec<u8>>>(6).unwrap_or(None),
         ))
     })?;
 
     // 流式逐行消费，避免 appmsg 分支将整表 BLOB 一次性 collect 进内存导致峰值暴涨
     let mut result = Vec::new();
     for row in rows_iter.by_ref() {
-        let (local_id, local_type, ts, real_sender_id, content_bytes, ct) = match row {
+        let (local_id, local_type, ts, real_sender_id, content_bytes, ct, packed_blob) = match row {
             Ok(r) => r,
             Err(_) => continue,
         };
         let content = decompress_message(&content_bytes, ct);
+        let voice_transcript = if type_code(local_type) == 34 {
+            packed_blob
+                .as_deref()
+                .and_then(super::packed::extract_voice_transcript)
+        } else {
+            None
+        };
         let (resolved_sender_uname, is_self) = resolve_message_sender(
             real_sender_id,
             &content,
@@ -1821,8 +1830,13 @@ fn query_messages_conn_with_owner(
             names_map,
             group_nicknames,
         );
-        let (text, truncated) =
-            truncate_raw_xml_if_needed(fmt_content(local_id, local_type, &content, is_group));
+        let (text, truncated) = truncate_raw_xml_if_needed(fmt_content_with_voice(
+            local_id,
+            local_type,
+            &content,
+            is_group,
+            voice_transcript.as_deref(),
+        ));
         let url = appmsg_url_for_message(local_type, &content);
 
         let mut msg = json!({
@@ -1841,6 +1855,9 @@ fn query_messages_conn_with_owner(
             msg["truncated"] = Value::Bool(true);
         }
         attach_type_fields(&mut msg, local_type, &content);
+        if type_code(local_type) == 34 {
+            super::packed::attach_voice_fields(&mut msg, &content, voice_transcript.as_deref());
+        }
         add_sender_identity(
             &mut msg,
             is_group,
@@ -1907,13 +1924,26 @@ fn search_in_table_with_owner(
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_");
-    let search_decoded_content = msg_type == Some(49);
+    let search_decoded_content = matches!(msg_type, Some(49) | Some(34));
     let keyword_lower = keyword.to_lowercase();
+    let packed_expr = super::packed::voice_packed_select_expr(conn, table);
+    let has_packed_col = packed_expr != "NULL";
+    let voice_blob_clause = !search_decoded_content && msg_type.is_none() && has_packed_col;
     let mut clauses: Vec<String> = Vec::new();
     let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
     if !search_decoded_content {
-        clauses.push("message_content LIKE ? ESCAPE '\\'".to_string());
-        params.push(Box::new(format!("%{}%", escaped_kw)));
+        if voice_blob_clause {
+            clauses.push(
+                "(message_content LIKE ? ESCAPE '\\' OR ((local_type & 4294967295) = 34 AND typeof(packed_info_data) = 'blob' AND length(packed_info_data) <= 65536 AND (instr(packed_info_data, ?) > 0 OR instr(packed_info_data, ?) > 0)))"
+                    .to_string(),
+            );
+            params.push(Box::new(format!("%{}%", escaped_kw)));
+            params.push(Box::new(keyword.as_bytes().to_vec()));
+            params.push(Box::new(keyword_lower.as_bytes().to_vec()));
+        } else {
+            clauses.push("message_content LIKE ? ESCAPE '\\'".to_string());
+            params.push(Box::new(format!("%{}%", escaped_kw)));
+        }
     }
     if let Some(s) = since {
         clauses.push("create_time >= ?".into());
@@ -1938,12 +1968,17 @@ fn search_in_table_with_owner(
     };
     let sql = format!(
         "SELECT local_id, local_type, create_time, real_sender_id,
-                message_content, WCDB_CT_message_content
+                message_content, WCDB_CT_message_content, {}
          FROM [{}] {} ORDER BY create_time DESC{}",
-        table, where_clause, limit_clause
+        packed_expr, table, where_clause, limit_clause
     );
     if !search_decoded_content {
-        params.push(Box::new(limit as i64));
+        let sql_limit = if voice_blob_clause {
+            limit.saturating_mul(2).max(limit)
+        } else {
+            limit
+        };
+        params.push(Box::new(sql_limit as i64));
     }
 
     let params_ref: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
@@ -1956,17 +1991,25 @@ fn search_in_table_with_owner(
             row.get::<_, i64>(3)?,
             get_content_bytes(row, 4),
             row.get::<_, i64>(5).unwrap_or(0),
+            row.get::<_, Option<Vec<u8>>>(6).unwrap_or(None),
         ))
     })?;
 
     // 流式逐行消费，避免 appmsg 分支将整表 BLOB 一次性 collect 进内存导致峰值暴涨
     let mut result = Vec::new();
     for row in rows_iter.by_ref() {
-        let (local_id, local_type, ts, real_sender_id, content_bytes, ct) = match row {
+        let (local_id, local_type, ts, real_sender_id, content_bytes, ct, packed_blob) = match row {
             Ok(r) => r,
             Err(_) => continue,
         };
         let content = decompress_message(&content_bytes, ct);
+        let voice_transcript = if type_code(local_type) == 34 {
+            packed_blob
+                .as_deref()
+                .and_then(super::packed::extract_voice_transcript)
+        } else {
+            None
+        };
         let (resolved_sender_uname, is_self) = resolve_message_sender(
             real_sender_id,
             &content,
@@ -1986,8 +2029,15 @@ fn search_in_table_with_owner(
             names_map,
             group_nicknames,
         );
-        let raw_text = fmt_content(local_id, local_type, &content, is_group);
-        if search_decoded_content && !matches_search_text(&content, &raw_text, keyword, &keyword_lower)
+        let raw_text = fmt_content_with_voice(
+            local_id,
+            local_type,
+            &content,
+            is_group,
+            voice_transcript.as_deref(),
+        );
+        if (search_decoded_content || type_code(local_type) == 34)
+            && !matches_search_text(&content, &raw_text, keyword, &keyword_lower)
         {
             continue;
         }
@@ -2010,6 +2060,9 @@ fn search_in_table_with_owner(
             msg["truncated"] = Value::Bool(true);
         }
         attach_type_fields(&mut msg, local_type, &content);
+        if type_code(local_type) == 34 {
+            super::packed::attach_voice_fields(&mut msg, &content, voice_transcript.as_deref());
+        }
         add_sender_identity(
             &mut msg,
             is_group,
@@ -2021,7 +2074,7 @@ fn search_in_table_with_owner(
             msg["url"] = serde_json::Value::String(u);
         }
         result.push(msg);
-        if search_decoded_content && result.len() >= limit {
+        if (search_decoded_content || voice_blob_clause) && result.len() >= limit {
             break;
         }
     }
@@ -2634,8 +2687,19 @@ fn decompress_or_str(data: &[u8]) -> String {
     String::from_utf8_lossy(data).into_owned()
 }
 
-/// Extract clean searchable text for local FTS5 index (covers plain text, appmsg titles/files/links/forwards).
-pub(crate) fn extract_indexable_text(lo32: i64, data: &[u8], ct: i64, is_group: bool) -> String {
+/// Extract clean searchable text for local FTS5 index (covers plain text, cached voice transcripts, appmsg, calls).
+pub(crate) fn extract_indexable_text_with_packed(
+    lo32: i64,
+    data: &[u8],
+    ct: i64,
+    is_group: bool,
+    packed_blob: Option<&[u8]>,
+) -> String {
+    if lo32 == 34 {
+        return packed_blob
+            .and_then(super::packed::extract_voice_transcript)
+            .unwrap_or_default();
+    }
     let raw = decompress_message(data, ct);
     match lo32 {
         1 => {
@@ -2646,7 +2710,7 @@ pub(crate) fn extract_indexable_text(lo32: i64, data: &[u8], ct: i64, is_group: 
             }
         }
         49 => fmt_content(0, lo32, &raw, is_group),
-        48 | 42 | 10000 | 10002 => fmt_content(0, lo32, &raw, is_group),
+        48 | 42 | 50 | 10000 | 10002 => fmt_content(0, lo32, &raw, is_group),
         _ => String::new(),
     }
 }
@@ -2719,6 +2783,10 @@ pub fn attach_type_fields(msg: &mut Value, local_type: i64, content: &str) {
         if code == 48 {
             if let Some(loc) = parse_location_metadata(content) {
                 obj.insert("location".into(), loc);
+            }
+        } else if code == 50 {
+            if let Some(call) = super::packed::parse_call_metadata(content) {
+                obj.insert("call".into(), call.to_json());
             }
         } else if code == 49 {
             if let Some(at) = appmsg_type_code(content) {
@@ -2878,14 +2946,24 @@ fn parse_link_metadata(content: &str) -> Option<Value> {
 }
 
 pub(crate) fn fmt_content(local_id: i64, local_type: i64, content: &str, is_group: bool) -> String {
+    fmt_content_with_voice(local_id, local_type, content, is_group, None)
+}
+
+pub(crate) fn fmt_content_with_voice(
+    local_id: i64,
+    local_type: i64,
+    content: &str,
+    is_group: bool,
+    voice_transcript: Option<&str>,
+) -> String {
     let base = (local_type as u64 & 0xFFFFFFFF) as i64;
     match base {
         3 => return format!("[图片] local_id={}", local_id),
-        34 => return "[语音]".into(),
+        34 => return super::packed::format_voice_content(content, voice_transcript),
         43 => return "[视频]".into(),
         47 => return "[表情]".into(),
         48 => return format_location_content(content).unwrap_or_else(|| "[位置]".into()),
-        50 => return "[通话]".into(),
+        50 => return super::packed::format_call_content(content),
         10000 => return parse_sysmsg(content).unwrap_or_else(|| "[系统消息]".into()),
         10002 => return parse_revoke(content).unwrap_or_else(|| "[撤回了一条消息]".into()),
         _ => {}
@@ -4616,12 +4694,13 @@ pub async fn q_new_messages(
 
             let msgs: Vec<Value> = match tokio::task::spawn_blocking(move || {
                 let id2u = load_id2u(&conn);
+                let packed_expr = super::packed::voice_packed_select_expr(&conn, &tname);
 
                 let sql = format!(
                     "SELECT local_id, local_type, create_time, real_sender_id,
-                            message_content, WCDB_CT_message_content
+                            message_content, WCDB_CT_message_content, {}
                      FROM [{}] WHERE create_time > ? ORDER BY create_time ASC LIMIT ?",
-                    tname
+                    packed_expr, tname
                 );
                 let rows: Vec<_> = conn
                     .prepare(&sql)
@@ -4634,6 +4713,7 @@ pub async fn q_new_messages(
                                 row.get::<_, i64>(3)?,
                                 get_content_bytes(row, 4),
                                 row.get::<_, i64>(5).unwrap_or(0),
+                                row.get::<_, Option<Vec<u8>>>(6).unwrap_or(None),
                             ))
                         })
                         .map(|it| it.filter_map(|r| r.ok()).collect())
@@ -4641,8 +4721,17 @@ pub async fn q_new_messages(
                     .unwrap_or_default();
 
                 let mut result = Vec::new();
-                for (local_id, local_type, ts, real_sender_id, content_bytes, ct) in rows {
+                for (local_id, local_type, ts, real_sender_id, content_bytes, ct, packed_blob) in
+                    rows
+                {
                     let content = decompress_message(&content_bytes, ct);
+                    let voice_transcript = if type_code(local_type) == 34 {
+                        packed_blob
+                            .as_deref()
+                            .and_then(super::packed::extract_voice_transcript)
+                    } else {
+                        None
+                    };
                     let (resolved_sender_uname, is_self) = resolve_message_sender(
                         real_sender_id,
                         &content,
@@ -4662,8 +4751,12 @@ pub async fn q_new_messages(
                         &names_map,
                         &group_nicknames2,
                     );
-                    let (text, truncated) = truncate_raw_xml_if_needed(fmt_content(
-                        local_id, local_type, &content, is_group,
+                    let (text, truncated) = truncate_raw_xml_if_needed(fmt_content_with_voice(
+                        local_id,
+                        local_type,
+                        &content,
+                        is_group,
+                        voice_transcript.as_deref(),
                     ));
                     let url = appmsg_url_for_message(local_type, &content);
                     let mut msg = json!({
@@ -4671,6 +4764,7 @@ pub async fn q_new_messages(
                         "username": uname2,
                         "is_group": is_group,
                         "chat_type": chat_type,
+                        "local_id": local_id,
                         "timestamp": ts,
                         "time": fmt_time(ts, "%Y-%m-%d %H:%M"),
                         "sender": sender,
@@ -4685,6 +4779,13 @@ pub async fn q_new_messages(
                         msg["truncated"] = Value::Bool(true);
                     }
                     attach_type_fields(&mut msg, local_type, &content);
+                    if type_code(local_type) == 34 {
+                        super::packed::attach_voice_fields(
+                            &mut msg,
+                            &content,
+                            voice_transcript.as_deref(),
+                        );
+                    }
                     add_sender_identity(
                         &mut msg,
                         is_group,
@@ -7616,5 +7717,77 @@ mod sns_tests {
         let (kept_plain, plain_trunc) = truncate_raw_xml_if_needed(long_plain.clone());
         assert!(!plain_trunc);
         assert_eq!(kept_plain, long_plain);
+    }
+
+    #[test]
+    fn voice_transcript_in_packed_info_data_works_in_history_and_search() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);
+             INSERT INTO Name2Id (rowid, user_name) VALUES (1, 'wxid_alice');
+             CREATE TABLE Msg_test (
+                 local_id INTEGER,
+                 local_type INTEGER,
+                 create_time INTEGER,
+                 real_sender_id INTEGER,
+                 message_content TEXT,
+                 WCDB_CT_message_content INTEGER,
+                 packed_info_data BLOB
+             );",
+        )
+        .unwrap();
+
+        // Build protobuf: field 1 = [0x00, 0x01] (tests NUL byte before field 5!), field 5 -> field 2 = UTF-8 transcript
+        let transcript = "今晚七点一起吃火锅".as_bytes();
+        let mut inner = vec![(2u8 << 3) | 2, transcript.len() as u8];
+        inner.extend_from_slice(transcript);
+        let mut packed = vec![(1u8 << 3) | 2, 2, 0x00, 0x01, (5u8 << 3) | 2, inner.len() as u8];
+        packed.extend_from_slice(&inner);
+
+        conn.execute(
+            "INSERT INTO Msg_test VALUES (10, 34, 1735500000, 1, '<msg><voicemsg voicelength=\"8200\"/></msg>', 0, ?1)",
+            rusqlite::params![packed],
+        )
+        .unwrap();
+
+        let mut names_map = HashMap::new();
+        names_map.insert("wxid_alice".into(), "Alice".into());
+        let gnick = HashMap::new();
+
+        // 1) History query surfaces duration + transcript
+        let hist = query_messages_conn_with_owner(
+            &conn, "Msg_test", "wxid_alice", "wxid_me", false, &names_map, &gnick,
+            None, None, None, None, None, 10, 0,
+        )
+        .unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["voice_duration_sec"], 8);
+        assert_eq!(hist[0]["voice_transcript"], "今晚七点一起吃火锅");
+        assert_eq!(hist[0]["content"], "[语音 8s] 今晚七点一起吃火锅");
+
+        // 2) Unfiltered search (`msg_type = None`) finds voice transcript even past 0x00 bytes
+        let hits_all = search_in_table_with_owner(
+            &conn, "Msg_test", "wxid_alice", "wxid_me", false, &names_map, &gnick,
+            "火锅", None, None, None, 10,
+        )
+        .unwrap();
+        assert_eq!(hits_all.len(), 1);
+        assert_eq!(hits_all[0]["voice_transcript"], "今晚七点一起吃火锅");
+
+        // 3) `--type voice` search finds voice transcript too
+        let hits_voice = search_in_table_with_owner(
+            &conn, "Msg_test", "wxid_alice", "wxid_me", false, &names_map, &gnick,
+            "火锅", None, None, Some(34), 10,
+        )
+        .unwrap();
+        assert_eq!(hits_voice.len(), 1);
+
+        // 4) Non-matching keyword returns 0 hits
+        let hits_miss = search_in_table_with_owner(
+            &conn, "Msg_test", "wxid_alice", "wxid_me", false, &names_map, &gnick,
+            "烤肉", None, None, None, 10,
+        )
+        .unwrap();
+        assert!(hits_miss.is_empty());
     }
 }

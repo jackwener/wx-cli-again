@@ -1,4 +1,15 @@
 use chrono::{Local, TimeZone};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static GLOBAL_REDACT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_global_redact(enabled: bool) {
+    GLOBAL_REDACT.store(enabled, Ordering::Relaxed);
+}
+
+pub fn is_global_redact() -> bool {
+    GLOBAL_REDACT.load(Ordering::Relaxed)
+}
 
 /// 输出格式
 pub enum Fmt {
@@ -11,11 +22,16 @@ pub struct OutputOpts {
     pub json: bool,
     pub with_meta: bool,
     pub debug_source: bool,
+    pub redact: bool,
 }
 
 impl OutputOpts {
     pub fn request_flags(self) -> (bool, bool) {
         (self.with_meta || self.debug_source, self.debug_source)
+    }
+
+    pub fn should_redact(self) -> bool {
+        self.redact || is_global_redact()
     }
 }
 
@@ -29,6 +45,15 @@ pub fn resolve(json: bool) -> Fmt {
 }
 
 pub fn print_value(value: &serde_json::Value, fmt: &Fmt) -> anyhow::Result<()> {
+    if is_global_redact() {
+        let mut copy = value.clone();
+        crate::privacy::redact_value(&mut copy);
+        return print_value_raw(&copy, fmt);
+    }
+    print_value_raw(value, fmt)
+}
+
+fn print_value_raw(value: &serde_json::Value, fmt: &Fmt) -> anyhow::Result<()> {
     match fmt {
         Fmt::Json => println!("{}", serde_json::to_string_pretty(value)?),
         Fmt::Yaml => print!("{}", serde_yaml::to_string(value)?),
@@ -37,7 +62,13 @@ pub fn print_value(value: &serde_json::Value, fmt: &Fmt) -> anyhow::Result<()> {
 }
 
 pub fn print_response(data: &serde_json::Value, opts: &OutputOpts) -> anyhow::Result<()> {
-    print_value(data, &resolve(opts.json))
+    if opts.should_redact() {
+        let mut copy = data.clone();
+        crate::privacy::redact_value(&mut copy);
+        print_value_raw(&copy, &resolve(opts.json))
+    } else {
+        print_value_raw(data, &resolve(opts.json))
+    }
 }
 
 pub fn emit_warnings(data: &serde_json::Value) {
@@ -149,6 +180,7 @@ mod tests {
             json: false,
             with_meta: false,
             debug_source: false,
+            redact: false,
         };
         assert_eq!(base.request_flags(), (false, false));
         assert_eq!(

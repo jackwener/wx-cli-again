@@ -66,12 +66,15 @@ pub fn cmd_record(
     output: Option<String>,
     json_out: bool,
 ) -> Result<()> {
-    let resp = transport::send(Request::Record {
+    let mut resp = transport::send(Request::Record {
         chat,
         local_id,
         list,
         limit,
     })?;
+    if super::output::is_global_redact() {
+        crate::privacy::redact_value(&mut resp.data);
+    }
 
     if list {
         let content = if json_out || format == "json" {
@@ -156,6 +159,66 @@ pub fn cmd_revoked(
     let until_ts = until.as_deref().map(parse_time_end).transpose()?;
     let resp = transport::send(Request::Revoked {
         chat,
+        since: since_ts,
+        until: until_ts,
+        limit,
+    })?;
+    print_value(&resp.data, &resolve(json_out))
+}
+
+pub fn cmd_calls(
+    chat: Option<String>,
+    missed_only: bool,
+    since: Option<String>,
+    until: Option<String>,
+    limit: usize,
+    json_out: bool,
+) -> Result<()> {
+    let since_ts = since.as_deref().map(parse_time).transpose()?;
+    let until_ts = until.as_deref().map(parse_time_end).transpose()?;
+    let resp = transport::send(Request::Calls {
+        chat,
+        missed_only,
+        since: since_ts,
+        until: until_ts,
+        limit,
+    })?;
+    print_value(&resp.data, &resolve(json_out))
+}
+
+pub fn cmd_solitaires(
+    chat: Option<String>,
+    query: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    limit: usize,
+    json_out: bool,
+) -> Result<()> {
+    let since_ts = since.as_deref().map(parse_time).transpose()?;
+    let until_ts = until.as_deref().map(parse_time_end).transpose()?;
+    let resp = transport::send(Request::Solitaires {
+        chat,
+        query,
+        since: since_ts,
+        until: until_ts,
+        limit,
+    })?;
+    print_value(&resp.data, &resolve(json_out))
+}
+
+pub fn cmd_friend_requests(
+    direction: Option<String>,
+    query: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    limit: usize,
+    json_out: bool,
+) -> Result<()> {
+    let since_ts = since.as_deref().map(parse_time).transpose()?;
+    let until_ts = until.as_deref().map(parse_time_end).transpose()?;
+    let resp = transport::send(Request::FriendRequests {
+        direction,
+        query,
         since: since_ts,
         until: until_ts,
         limit,
@@ -873,24 +936,30 @@ pub fn cmd_kb_topic_delete(id: String, json_out: bool) -> Result<()> {
 
 // ─── Native MCP (`wx mcp`) ───────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_mcp(
     http: Option<String>,
     token: Option<String>,
     max_bytes: usize,
     tool_prefix: String,
     tool_sep: String,
+    toolsets: Vec<String>,
     strip_wxid: bool,
+    redact: bool,
     print_config: bool,
 ) -> Result<()> {
-    if print_config {
-        return mcp::print_client_config(http.as_deref());
-    }
+    let normalized_toolsets = mcp::validate_toolsets(&toolsets)?;
     let cfg = McpConfig {
         max_bytes: max_bytes.max(8192),
         tool_prefix,
         tool_sep,
         strip_wxid,
+        redact,
+        toolsets: normalized_toolsets,
     };
+    if print_config {
+        return mcp::print_client_config(http.as_deref(), &cfg);
+    }
     if let Some(addr) = http {
         let tok = token
             .or_else(|| std::env::var("WX_MCP_TOKEN").ok())

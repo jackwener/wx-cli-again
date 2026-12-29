@@ -524,19 +524,20 @@ pub fn build(rebuild: bool, max_per_table: Option<usize>) -> Result<Value> {
                 .unwrap_or_else(|| username.clone());
             let is_group = username.contains("@chatroom");
 
+            let packed_expr = crate::daemon::packed::voice_packed_select_expr(&src_conn, &tname);
             let sql = if let Some(cap) = max_per_table {
                 format!(
                     "SELECT local_id, local_type, create_time, real_sender_id,
-                            message_content, WCDB_CT_message_content
+                            message_content, WCDB_CT_message_content, {}
                      FROM [{}] ORDER BY create_time DESC LIMIT {}",
-                    tname, cap
+                    packed_expr, tname, cap
                 )
             } else {
                 format!(
                     "SELECT local_id, local_type, create_time, real_sender_id,
-                            message_content, WCDB_CT_message_content
+                            message_content, WCDB_CT_message_content, {}
                      FROM [{}]",
-                    tname
+                    packed_expr, tname
                 )
             };
 
@@ -555,15 +556,22 @@ pub fn build(rebuild: bool, max_per_table: Option<usize>) -> Result<Value> {
                     r.get::<_, i64>(3).unwrap_or(0),
                     bytes,
                     r.get::<_, i64>(5).unwrap_or(0),
+                    r.get::<_, Option<Vec<u8>>>(6).unwrap_or(None),
                 ))
             }) else {
                 continue;
             };
 
             for row in rows.flatten() {
-                let (local_id, raw_type, ts, real_sender_id, bytes, ct) = row;
+                let (local_id, raw_type, ts, real_sender_id, bytes, ct, packed_blob) = row;
                 let lo32 = (raw_type as u64 & 0xFFFF_FFFF) as i64;
-                let text = crate::daemon::query::extract_indexable_text(lo32, &bytes, ct, is_group);
+                let text = crate::daemon::query::extract_indexable_text_with_packed(
+                    lo32,
+                    &bytes,
+                    ct,
+                    is_group,
+                    packed_blob.as_deref(),
+                );
                 if text.trim().is_empty() {
                     continue;
                 }

@@ -327,6 +327,58 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             Ok(v) => Response::ok(v),
             Err(e) => Response::err(e.to_string()),
         },
+        Calls {
+            chat,
+            missed_only,
+            since,
+            until,
+            limit,
+        } => {
+            match super::query_ext::q_calls(
+                db,
+                &names_arc,
+                chat,
+                missed_only,
+                since,
+                until,
+                limit,
+            )
+            .await
+            {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Solitaires {
+            chat,
+            query,
+            since,
+            until,
+            limit,
+        } => {
+            match super::query_ext::q_solitaires(db, &names_arc, chat, query, since, until, limit)
+                .await
+            {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        FriendRequests {
+            direction,
+            query,
+            since,
+            until,
+            limit,
+        } => {
+            match super::query_ext::q_friend_requests(
+                db, &names_arc, direction, query, since, until, limit,
+            )
+            .await
+            {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
         BatchHistory {
             chats,
             chat_types,
