@@ -18,8 +18,8 @@
 
 - **零依赖单二进制** — 纯 Rust 编译，无 Node / Python 运行时依赖，支持 macOS / Linux / Windows
 - **完全本地、只读访问** — 数据不出本机，基于在线 SQLCipher 4 与 mtime/WAL 缓存，无需全量预解密
-- **原生 Rust MCP Server** — `wx mcp` 支持 stdio 与安全回环 Streamable HTTP，内置 30 个只读工具、5 个 Resources、4 个 Prompts、256 KiB 字节预算截断保游标、隐私脱敏与原生图片块
-- **毫秒级检索** — 本地 CJK FTS5 索引（`wx index`）支持 1–2 字中文子串与符号检索
+- **原生 Rust MCP Server** — `wx mcp` 支持 stdio 与安全回环 Streamable HTTP，内置 34 个只读工具、5 个 Resources、4 个 Prompts，支持 `--toolsets` 渐进式裁剪、`--redact` / `--strip-wxid` 脱敏、防间接提示注入、256 KiB 字节预算截断保游标与原生图片块
+- **毫秒级检索与语音转文字缓存** — 本地 CJK FTS5 索引（`wx index`）支持 1–2 字中文子串检索；自动读取微信客户端已缓存的语音转文字（`packed_info_data`），覆盖历史、搜索、时间线、FTS5 索引与实时监听
 - **本地确定性情报与关系分析** — 零外部 LLM 依赖：群聊去噪分线程（`wx digest group`）、30 天未兑现承诺与待回复（`wx digest contacts` / `wx relations`）、跨群规范链接（`wx links`）、转账/文件/小程序台账（`wx extras`）、7×24 热力图（`wx report`）、回复风格画像（`wx style`）
 - **公众号整理与个人知识库** — `wx articles`（多图文展开、多源聚合、白名单抓正文、主题日报）与 `wx kb`（双命名空间 Obsidian Vault、零 AI 体检、跨源 Topic 追踪、单文件交互式 HTML 简报）
 - **媒体、表情包与存储管理** — 全类型附件提取、语音导出解码、朋友圈 ISAAC-64 解密、表情包离线导出（`wx emoji`）、按会话归因的空间盘点及可恢复安全隔离清理（`wx storage`）
@@ -28,7 +28,7 @@
 
 ## 使用示例
 
-所有命令默认输出 YAML（省 token、易读），加 `--json` 切换 JSON。时间参数统一支持绝对日期、Unix 时间戳、相对时长（`24h` / `7d` / `2w` / `1mo`）与自然语言（`today` / `今天` / `昨天` / `3天前`）。
+所有命令默认输出 YAML（省 token、易读），加 `--json` 切换 JSON，加全局 `--redact` 自动脱敏 API Key、Token、手机号、邮箱与身份证号。时间参数统一支持绝对日期、Unix 时间戳、相对时长（`24h` / `7d` / `2w` / `1mo`）与自然语言（`today` / `今天` / `昨天` / `3天前`）。
 
 ```bash
 # 会话、未读、历史与毫秒级全文搜索
@@ -59,10 +59,10 @@ wx storage summary --top 20
 
 | 分类 | 核心命令 | 说明 |
 |------|----------|------|
-| 会话与消息 | `sessions` `unread` `new-messages` `timeline` `watch` | 最近会话、按类型过滤未读、增量新消息、全局时间线与 JSONL 实时流 |
-| 历史与检索 | `history` `context` `record` `revoked` `search` `index` | 游标翻页历史、前后上下文、合并转发全展开、撤回审计、全库搜索与 CJK FTS5 索引 |
+| 会话与消息 | `sessions` `unread` `new-messages` `timeline` `watch` | 最近会话、按类型过滤未读、增量新消息、全局时间线与原生事件驱动（`inotify`/`kqueue`）实时流（支持过滤与只读撤回缓存） |
+| 历史与检索 | `history` `context` `record` `calls` `revoked` `search` `index` | 游标翻页历史（含语音转文字缓存）、前后上下文、合并转发全展开、语音/视频通话记录、撤回审计、全库搜索与 CJK FTS5 索引 |
 | 情报与关系 | `digest` `links` `relations` `extras` `stats` `report` `style` | 群聊分线程简报、承诺跟进、链接雷达、冷热关系、转账/文件/小程序、单会话统计与热力图 |
-| 联系人与群组 | `contacts` `labels` `members` `common-groups` `announcements` | 联系人/标签筛选、群成员名片、共同群交集/引荐与群公告 |
+| 联系人与群组 | `contacts` `labels` `members` `common-groups` `announcements` `solitaires` `friend-requests` | 联系人/标签筛选、群成员名片、共同群交集/引荐、群公告、群接龙与好友申请记录 |
 | 公众号与知识库 | `biz-articles` `articles` `kb` | 公众号多源汇总/抓正文/日报，双命名空间 Obsidian Vault、体检与 Topic 追踪 |
 | 朋友圈与收藏 | `sns-notifications` `sns-feed` `sns-search` `favorites` | 本地已缓存朋友圈互动通知/时间线/搜索与微信收藏 |
 | 媒体与存储 | `attachments` `extract` `media` `emoji` `storage` | 图片/视频/文件/语音提取、`.dat` 与朋友圈解密、表情包导出、空间盘点与隔离清理 |
@@ -127,11 +127,12 @@ npx skills add jackwener/wx-cli-again
 直接将本地微信数据接入 Claude Desktop、Claude Code、Cursor、Windsurf 等 MCP 客户端：
 
 ```bash
-wx mcp            # 默认 stdio 模式（30 个只读工具 + 5 Resources + 4 Prompts）
-wx mcp --config   # 打印可直接粘贴到客户端的 JSON 配置
+wx mcp                        # 默认 stdio 模式（34 个只读工具 + 5 Resources + 4 Prompts）
+wx mcp --toolsets triage      # 仅暴露高频日常 10 个工具，节省上下文 token（另支持 core/intel/media/kb/social）
+wx mcp --config               # 打印可直接粘贴到客户端的 JSON 配置
 ```
 
-所有工具声明只读 `annotations`，默认带 256 KiB 字节预算截断保游标，支持 `--strip-wxid` 隐私脱敏、`wx_extract_attachment` 原生图片块（`inline_image: true`）以及带 Bearer Token 的本机回环 Streamable HTTP。完整参数见 [部署与初始化指南](docs/deployment.md#mcp-server-配置)，MCP Registry 清单见 [server.json](server.json)。
+所有工具声明只读 `annotations`，默认内置 BiDi/零宽字符清理与不可信数据防提示注入声明，带 256 KiB 字节预算截断保游标，支持 `--strip-wxid` / `--redact` 脱敏、`wx_extract_attachment` 原生图片块（`inline_image: true`）以及带 Bearer Token 的本机回环 Streamable HTTP。完整参数见 [部署与初始化指南](docs/deployment.md#mcp-server-配置)，MCP Registry 清单见 [server.json](server.json)。
 
 ---
 

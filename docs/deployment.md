@@ -197,7 +197,7 @@ wx key set message/message_1.db <64位hex>   # 手动写入并校验单个 DB �
 
 ## MCP Server 配置
 
-`wx mcp` 提供原生 Rust MCP Server，默认通过 stdio 暴露 30 个只读工具（`readOnlyHint: true`、`destructiveHint: false`）、5 个 Resources（`wx://*`）和 4 个 Prompts。标准 MCP Registry 清单见 [server.json](../server.json)。
+`wx mcp` 提供原生 Rust MCP Server，默认通过 stdio 暴露 34 个只读工具（`readOnlyHint: true`、`destructiveHint: false`）、5 个 Resources（`wx://*`）和 4 个 Prompts，内置不可信外部数据声明与 BiDi/零宽字符清理。标准 MCP Registry 清单见 [server.json](../server.json)。
 
 ### stdio 模式（默认，适合本地客户端）
 
@@ -205,13 +205,16 @@ wx key set message/message_1.db <64位hex>   # 手动写入并校验单个 DB �
 
 ```bash
 wx mcp --config
+wx mcp --toolsets triage --redact --config   # 附带工具集与脱敏参数生成配置
 ```
 
 常用运行参数：
 
 ```bash
-wx mcp                                     # 默认 stdio，工具名前缀 wx_，响应字节预算 256 KiB
+wx mcp                                     # 默认 stdio，全部 34 个工具，响应字节预算 256 KiB
+wx mcp --toolsets triage                   # 仅暴露日常高频 10 个工具（可选 all/triage/core/intel/media/kb/social，逗号组合）
 wx mcp --strip-wxid                        # 隐私模式：返回远端 LLM 前剥离原始 wxid / username
+wx mcp --redact                            # 自动脱敏 API Key、Token、URL 凭据、PEM、手机号、邮箱与身份证号
 wx mcp --max-bytes 131072                  # 自定义单次工具返回字节上限（超限时保留分页游标与 meta）
 wx mcp --tool-prefix wechat --tool-sep .   # 自定义工具名前缀与分隔符（_ 或 .；也可用 WX_MCP_TOOL_SEP）
 ```
@@ -245,6 +248,8 @@ wx mcp --http 127.0.0.1:8790 --token <至少24位随机密钥>
 ├── config.json           # 配置（db_dir / keys_file / decrypted_dir / wechat_process）
 ├── all_keys.json         # 数据库密钥（敏感文件，权限 0600，切勿分享）
 ├── daemon.sock/.pid/.log # wx-daemon IPC 套接字、PID 与日志
+├── watch_state.json      # `wx watch` 原子持久化断点
+├── recall_archive.jsonl  # 可选 `wx watch --archive-recalls` 纯只读近期消息缓存
 ├── search_index.db       # 可选本地 CJK FTS5 全文索引（wx index build）
 ├── cache/
 │   ├── _mtimes.json      # 分片 mtime 索引

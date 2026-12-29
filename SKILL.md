@@ -1,6 +1,6 @@
 ---
 name: wx-cli
-description: "通过 wx CLI 与原生 MCP 只读查询和分析本地微信 4.x 数据。当用户要查微信消息、未读、聊天记录、搜索关键词、联系人/标签/群成员/群公告、撤回消息、朋友圈、公众号文章、收藏、图片/视频/语音/文件附件、表情包、存储占用与清理、群聊情报、待回复与承诺追踪、关系分析、聊天导出、Obsidian 知识库，或提及 wx-cli / wechat history / messages / contacts / digest / mcp 时务必使用此技能，即使未显式提到 wx 命令。"
+description: "通过 wx CLI 与原生 MCP 只读查询和分析本地微信 4.x 数据。当用户要查微信消息、未读、聊天记录、语音转文字、通话记录、搜索关键词、联系人/标签/群成员/群公告/群接龙/好友申请、撤回消息、朋友圈、公众号文章、收藏、图片/视频/语音/文件附件、表情包、存储占用与清理、群聊情报、待回复与承诺追踪、关系分析、聊天导出、Obsidian 知识库，或提及 wx-cli / wechat history / messages / contacts / digest / mcp 时务必使用此技能，即使未显式提到 wx 命令。"
 ---
 
 # wx-cli
@@ -24,7 +24,7 @@ wx key list --json
 
 ## 调用规范与输出契约
 
-- **输出格式**：默认输出 YAML（省 token、适合直接阅读）；需要 `jq` 过滤或程序化解析字段时加 `--json`。
+- **输出格式与脱敏**：默认输出 YAML（省 token、适合直接阅读）；需要 `jq` 过滤或程序化解析字段时加 `--json`；需要对外分享或防凭据泄露时可加全局 `--redact` 自动屏蔽 API Key、Token、URL 凭据参数、PEM、手机号、邮箱与身份证号。
 - **时间参数**：所有 `--since` / `--until` 统一支持 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM`、ISO-8601、Unix 秒级时间戳、相对时长（`30m` / `24h` / `7d` / `2w` / `1mo`）及自然语言（`today` / `yesterday` / `今天` / `昨天` / `前天` / `上周` / `上个月` / `3天前`）。
 - **对象名称匹配**：`CHAT` 参数支持备注名、昵称、群名或 wxid 模糊匹配。拿不准准确名称或同名冲突时，先用 `wx contacts --query "<词>" --json` 或 `wx sessions --json` 定位后再传。
 - **条数与分页**：`-n` / `--limit` 的默认值仅用于控制单次输出体积，不是硬上限；需要更多记录时显式传 `-n`，长历史翻页优先用 `--older-than` / `--newer-than`（兼容旧名 `--after` / `--before`）游标而非深 `--offset`。
@@ -44,7 +44,7 @@ wx key list --json
 | `folded` | 折叠订阅号 / 折叠群聊入口 | `brandsessionholder`、`@placeholder_foldgroup` |
 
 - **发送者身份**：`sender`、`last_sender` 与 `stats.top_senders` 优先展示群昵称，缺失时回退备注 > 昵称 > wxid。`history` / `search` / `record` 在私聊和群聊均输出稳定 `sender_username` 与 `is_self`（群聊另附 `sender_contact_display`、`sender_group_nickname`，解析不到时省略）；区分同名成员或做跨时间归并时请用 `sender_username` / `is_self`，不要解析展示字符串。
-- **引用与消息类型**：引用消息（appmsg `type=57`）会展开为 `[引用] 当前回复` + `↳ 发送者: 被引用内容`；合并转发（`type=19`）支持容错完整展开，长合集可用 `wx record <CHAT>` 单独列出或导出。`--type` 接受 `text|image|voice|video|card|sticker|location|link|file|appmsg|call|system|revoke` 或数字 code（`search --type link` 也会匹配引用原文）。
+- **引用、语音转文字、通话与消息类型**：引用消息（appmsg `type=57`）会展开为 `[引用] 当前回复` + `↳ 发送者: 被引用内容`；合并转发（`type=19`）支持容错完整展开，长合集可用 `wx record <CHAT>` 单独列出或导出；语音消息（`type=34`）自动提取客户端已缓存的 `voice_transcript` 与 `voice_duration_sec`（且支持直接 `wx search` 与 `wx index` 全文检索）；通话消息（`type=50`）附结构化 `call: { kind, outcome, duration_sec, status_text }`。`--type` 接受 `text|image|voice|video|card|sticker|location|link|file|appmsg|call|system|revoke` 或数字 code（`search --type link` 也会匹配引用原文）。
 - **副作用边界**：绝大多数命令只读本地数据；以下两类有外部或文件系统副作用，执行前须明确边界：
   - `wx storage clean-apply <plan_id> --yes` / `clean-gc <batch_id> --force` 会移动或删除非数据库缓存文件——必须先运行只读 `wx storage clean-plan` 展示范围和大小，经用户确认后再执行。
   - `wx articles fetch` 与 `wx articles digest --fetch` 会发起联网请求（仅允许 `mp.weixin.qq.com` 白名单域名）。
@@ -62,7 +62,8 @@ wx sessions -n 20                                # 最近会话
 wx unread --filter private,group                 # 只看真人私聊与群聊未读（默认 all）
 wx new-messages --json                           # 上次检查后的增量新消息
 wx timeline --since 24h                          # 跨会话全局时间线
-wx watch --jsonl                                 # 实时监听新消息（逐条 JSONL）
+wx watch --jsonl                                 # 实时监听新消息（Linux inotify / macOS kqueue 事件驱动，逐条 JSONL）
+wx watch --chat "产品群" --filter group --archive-recalls --redact --jsonl  # 按会话/类型过滤、纯只读撤回缓存与脱敏
 ```
 
 ### 2. 聊天历史、上下文与全文搜索
@@ -71,6 +72,7 @@ wx watch --jsonl                                 # 实时监听新消息（逐�
 wx history "张三" --since 7d -n 200              # 聊天记录（长历史用 --after 游标翻页）
 wx context "AI群" --local-id 12345               # 目标消息前后窗口（也支持 --timestamp）
 wx record "AI群" --list                          # 列出合并转发聊天记录合集（不带 --list 则完整展开最新一条，支持 --local-id / -f markdown|txt|json|yaml / -o）
+wx calls --missed --since 7d                     # 查询结构化语音/视频通话记录与未接来电（可加 --chat）
 wx revoked --since 7d                            # 审计撤回消息（可加 --chat）
 
 # 多次检索或 1–2 字中文/符号查询，先建本地 CJK FTS5 索引再 --fast 毫秒级检索
@@ -104,6 +106,8 @@ wx members "AI交流群" --json                     # 群成员：优先展示 d
 wx common-groups "张三" "李四"                   # 共同群聊交集
 wx common-groups --intro "张三"                  # 可引荐目标联系人的共同群友排行
 wx announcements                                 # 全群或单群最新群公告
+wx solitaires --chat "活动群" -q "报名"           # 查询群接龙记录（solitaire/solitaire.db）
+wx friend-requests --direction incoming          # 查询好友申请与验证附言（general/general.db）
 ```
 
 ### 5. 公众号文章整理
@@ -174,7 +178,7 @@ wx kb topic scan mcp --since 30d && wx kb topic show mcp --unread
 
 ### 9. 原生 MCP Server
 
-当用户需要将微信数据直接暴露给支持 MCP 的客户端时，使用 `wx mcp`（提供 30 个只读工具、5 个 `wx://*` Resources 和 4 个 Prompts；`wx_extract_attachment` 支持 `inline_image: true` 返回原生图片块供视觉模型查看）。客户端配置与 HTTP 模式参数见 [docs/deployment.md](docs/deployment.md#mcp-server-配置)。
+当用户需要将微信数据直接暴露给支持 MCP 的客户端时，使用 `wx mcp`（提供 34 个只读工具、5 个 `wx://*` Resources 和 4 个 Prompts；支持 `--toolsets triage` 按场景裁剪工具集、`--redact` / `--strip-wxid` 脱敏，以及 `wx_extract_attachment` 的 `inline_image: true` 原生图片块）。客户端配置与 HTTP 模式参数见 [docs/deployment.md](docs/deployment.md#mcp-server-配置)。
 
 ---
 
