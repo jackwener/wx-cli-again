@@ -598,6 +598,9 @@ pub(crate) fn collect_salt_adjacent_keys(
     out_keys: &mut Vec<String>,
     seen: &mut std::collections::HashSet<String>,
 ) {
+    if salts.is_empty() || buf.len() < 48 {
+        return;
+    }
     SaltMatcher::new(salts).scan(buf, out_keys, seen);
 }
 
@@ -1173,7 +1176,7 @@ mod tests {
         let salt = [0x5au8; 16];
         let mut key = [0x3cu8; 32];
         for (i, b) in key.iter_mut().enumerate() {
-            *b = *b ^ (i as u8);
+            *b ^= i as u8;
         }
         let mut buf = key.to_vec();
         buf.extend_from_slice(&salt);
