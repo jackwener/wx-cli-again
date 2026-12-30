@@ -601,16 +601,71 @@ pub(crate) fn collect_salt_adjacent_keys(
     if salts.is_empty() || buf.len() < 48 {
         return;
     }
-    // 关键偏移：key 紧邻 salt，以及常见的 8/16 字节对齐填充
-    const BEFORE: [usize; 3] = [32, 40, 48];
-    const AFTER: [usize; 3] = [0, 8, 16];
+    SaltMatcher::new(salts).scan(buf, out_keys, seen);
+}
 
-    for salt in salts {
-        let mut start = 0usize;
-        while start + 16 <= buf.len() {
-            // 简单 memmem：找 salt
-            if let Some(rel) = find_slice(&buf[start..], salt) {
-                let i = start + rel;
+/// 单遍 2-byte 前缀位图索引：一次扫描定位所有与已知 DB salt 相邻的候选密钥，
+/// 避免「salt 数量 × 缓冲区大小」的逐 salt 全缓冲滑窗扫描。
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+struct SaltMatcher {
+    bitset: [u64; 1024], // 8 KB：65536 个 2-byte 前缀的 bitset（常驻 L1）
+    salts: Vec<(u16, [u8; 16])>, // 按 2-byte 前缀排序并去重，用于命中后的精确比对
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+impl SaltMatcher {
+    fn new(raw_salts: &[[u8; 16]]) -> Self {
+        let mut bitset = [0u64; 1024];
+        let mut salts: Vec<(u16, [u8; 16])> = raw_salts
+            .iter()
+            .map(|&s| {
+                let prefix = u16::from_ne_bytes([s[0], s[1]]);
+                bitset[(prefix >> 6) as usize] |= 1u64 << (prefix & 63);
+                (prefix, s)
+            })
+            .collect();
+        salts.sort_unstable();
+        salts.dedup();
+        Self { bitset, salts }
+    }
+
+    fn scan(
+        &self,
+        buf: &[u8],
+        out_keys: &mut Vec<String>,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        if self.salts.is_empty() || buf.len() < 48 {
+            return;
+        }
+        let end = buf.len() - 16;
+        for i in 0..=end {
+            let prefix = u16::from_ne_bytes([buf[i], buf[i + 1]]);
+            if (self.bitset[(prefix >> 6) as usize] & (1u64 << (prefix & 63))) != 0 {
+                self.check_salt_at(buf, i, prefix, out_keys, seen);
+            }
+        }
+    }
+
+    /// 只有 2-byte 前缀命中（概率约 N_salts / 65536）时才进入完整 16-byte salt 比对。
+    #[cold]
+    #[inline(never)]
+    fn check_salt_at(
+        &self,
+        buf: &[u8],
+        i: usize,
+        prefix: u16,
+        out_keys: &mut Vec<String>,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        // 关键偏移：key 紧邻 salt，以及常见的 8/16 字节对齐填充
+        const BEFORE: [usize; 3] = [32, 40, 48];
+        const AFTER: [usize; 3] = [0, 8, 16];
+
+        let slice = &buf[i..i + 16];
+        let mut idx = self.salts.partition_point(|(p, _)| *p < prefix);
+        while idx < self.salts.len() && self.salts[idx].0 == prefix {
+            if self.salts[idx].1 == slice {
                 for off in BEFORE {
                     if i >= off {
                         push_raw_key(&buf[i - off..i - off + 32], out_keys, seen);
@@ -622,19 +677,12 @@ pub(crate) fn collect_salt_adjacent_keys(
                         push_raw_key(&buf[kstart..kstart + 32], out_keys, seen);
                     }
                 }
-                start = i + 1;
-            } else {
-                break;
+                // 相同 16 字节 salt 已去重，不可能再匹配第二个不同 salt
+                return;
             }
+            idx += 1;
         }
     }
-}
-
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
-fn find_slice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
@@ -1048,6 +1096,108 @@ mod tests {
         collect_salt_adjacent_keys(&buf, &[salt], &mut out, &mut seen);
         let expect = key.iter().map(|b| format!("{:02x}", b)).collect::<String>();
         assert!(out.iter().any(|h| h == &expect), "got {out:?}");
+    }
+
+    /// 朴素逐 salt 滑窗参考实现（与优化前的 collect_salt_adjacent_keys 行为一致），用于对拍。
+    fn reference_salt_adjacent(
+        buf: &[u8],
+        salts: &[[u8; 16]],
+        out_keys: &mut Vec<String>,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        if salts.is_empty() || buf.len() < 48 {
+            return;
+        }
+        const BEFORE: [usize; 3] = [32, 40, 48];
+        const AFTER: [usize; 3] = [0, 8, 16];
+        for salt in salts {
+            for i in 0..=(buf.len() - 16) {
+                if &buf[i..i + 16] != salt {
+                    continue;
+                }
+                for off in BEFORE {
+                    if i >= off {
+                        push_raw_key(&buf[i - off..i - off + 32], out_keys, seen);
+                    }
+                }
+                for off in AFTER {
+                    let kstart = i + 16 + off;
+                    if kstart + 32 <= buf.len() {
+                        push_raw_key(&buf[kstart..kstart + 32], out_keys, seen);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn salt_adjacent_matches_naive_reference_across_offsets_and_prefix_collisions() {
+        // 多个 salt 共享同一个 2-byte 前缀，另含重复 salt，验证位图假阳性 + 前缀碰撞桶都正确处理
+        let s1_arr = [0x12u8, 0x34];
+        let mut salt_a = [0u8; 16];
+        salt_a[..2].copy_from_slice(&s1_arr);
+        let mut salt_b = [0u8; 16];
+        salt_b[..2].copy_from_slice(&s1_arr);
+        salt_b[15] = 0xff;
+        let salt_c = [0xabu8; 16];
+        let salts = vec![salt_a, salt_b, salt_c, salt_a]; // 含重复 salt
+
+        // 固定种子伪随机填充，避免纯零/纯重复字节被低熵过滤影响边界断言
+        let mut state: u64 = 0x9e3779b97f4a7c15;
+        let mut buf = vec![0u8; 8192];
+        for b in &mut buf {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (state >> 33) as u8;
+        }
+
+        // 覆盖：紧邻前/后、8/16 字节对齐偏移、非对齐位置、头部不足 BEFORE、尾部截断 AFTER
+        let positions = [0usize, 1, 7, 16, 31, 32, 40, 48, 100, 500, 8096, 8144, 8150];
+        for (k, &pos) in positions.iter().enumerate() {
+            let salt = [&salt_a, &salt_b, &salt_c][k % 3];
+            if pos + 16 <= buf.len() {
+                buf[pos..pos + 16].copy_from_slice(salt);
+            }
+        }
+
+        let mut expected = Vec::new();
+        reference_salt_adjacent(&buf, &salts, &mut expected, &mut std::collections::HashSet::new());
+        let mut got = Vec::new();
+        collect_salt_adjacent_keys(&buf, &salts, &mut got, &mut std::collections::HashSet::new());
+
+        let expected_set: std::collections::HashSet<_> = expected.iter().collect();
+        let got_set: std::collections::HashSet<_> = got.iter().collect();
+        assert!(!expected_set.is_empty(), "reference should find candidates");
+        assert_eq!(got_set, expected_set, "salt matcher must match naive scan exactly");
+        assert_eq!(got.len(), got_set.len(), "output keys must be deduplicated");
+    }
+
+    #[test]
+    fn salt_adjacent_respects_preexisting_seen_and_empty_inputs() {
+        let salt = [0x5au8; 16];
+        let mut key = [0x3cu8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b ^= i as u8;
+        }
+        let mut buf = key.to_vec();
+        buf.extend_from_slice(&salt);
+
+        let key_hex: String = key.iter().map(|b| format!("{:02x}", b)).collect();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(key_hex.clone());
+        let mut out = Vec::new();
+        collect_salt_adjacent_keys(&buf, &[salt], &mut out, &mut seen);
+        assert!(!out.contains(&key_hex), "already-seen key must not be re-emitted");
+
+        // 空 salts、短缓冲区（< 48 字节）均安全返回空结果
+        for (b, s) in [
+            (&buf[..], &[][..]),
+            (&[0u8; 47][..], &[[0x11u8; 16]][..]),
+            (&[][..], &[[0x11u8; 16]][..]),
+        ] {
+            let mut o = Vec::new();
+            collect_salt_adjacent_keys(b, s, &mut o, &mut std::collections::HashSet::new());
+            assert!(o.is_empty());
+        }
     }
 
     #[cfg(unix)]
