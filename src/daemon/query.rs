@@ -6460,6 +6460,7 @@ pub async fn q_extract(
     attachment_id: &str,
     output: &str,
     overwrite: bool,
+    jpeg: bool,
 ) -> Result<Value> {
     use crate::attachment::{
         attachment_id::AttachmentId,
@@ -6500,28 +6501,7 @@ pub async fn q_extract(
         let out_p = output_path.clone();
         let report = tokio::task::spawn_blocking(move || -> Result<Value> {
             for (rel, conn) in media_paths {
-                let chat_id: Option<i64> = conn
-                    .query_row(
-                        "SELECT rowid FROM Name2Id WHERE user_name = ?1 LIMIT 1",
-                        [&chat_u],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                let blob: Option<Vec<u8>> = if let Some(cid) = chat_id {
-                    conn.query_row(
-                        "SELECT voice_data FROM VoiceInfo WHERE chat_name_id = ?1 AND (local_id = ?2 OR create_time = ?3) ORDER BY ABS(create_time - ?3) ASC LIMIT 1",
-                        rusqlite::params![cid, lid, ts],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                } else {
-                    conn.query_row(
-                        "SELECT voice_data FROM VoiceInfo WHERE local_id = ?1 AND create_time = ?2 LIMIT 1",
-                        rusqlite::params![lid, ts],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                };
+                let blob = super::voice_parts::lookup(&conn, &chat_u, lid, ts)?;
                 if let Some(data) = blob {
                     if !data.is_empty() {
                         std::fs::write(&out_p, &data)?;
@@ -6645,6 +6625,21 @@ pub async fn q_extract(
 
         let decoded = decoder::dispatch(&dat_bytes, v2_key)?;
 
+        if jpeg && decoded.format == "hevc" {
+            let jpg = decoder::wxgf::transcode_to_jpeg(&decoded.data)?;
+            std::fs::write(&output_path2, &jpg.data)?;
+            return Ok(json!({
+                "kind": id_for_task.kind.as_str(), "md5": resolved.md5,
+                "dat_path": resolved.dat_path.display().to_string(), "dat_size": resolved.size,
+                "output": output_path2.display().to_string(), "output_size": jpg.data.len(),
+                "source_format": decoded.format, "source_size": decoded.data.len(),
+                "format": "jpg", "decoder": format!("{}+wxgf_ffmpeg", decoded.decoder),
+                "transcoder": format!("ffmpeg:{}", jpg.ffmpeg),
+                "wxgf_partition_offset": jpg.partition.offset,
+                "wxgf_partition_size": jpg.partition.size,
+                "wxgf_partition_ratio": jpg.partition.ratio,
+            }));
+        }
         // 写盘
         std::fs::write(&output_path2, &decoded.data)
             .with_context(|| format!("写出文件失败：{}", output_path2.display()))?;

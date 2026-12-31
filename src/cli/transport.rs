@@ -193,6 +193,7 @@ fn start_daemon() -> Result<()> {
             .map(|(f, g)| (std::process::Stdio::from(f), std::process::Stdio::from(g)))
             .unwrap_or_else(|_| (std::process::Stdio::null(), std::process::Stdio::null()));
         let mut cmd = std::process::Command::new(&exe);
+        configure_daemon(&mut cmd);
         cmd.env("WX_DAEMON_MODE", "1")
             .stdin(std::process::Stdio::null())
             .stdout(stdout_stdio)
@@ -221,7 +222,9 @@ fn start_daemon() -> Result<()> {
             .and_then(|f| f.try_clone().map(|g| (f, g)))
             .map(|(f, g)| (std::process::Stdio::from(f), std::process::Stdio::from(g)))
             .unwrap_or_else(|_| (std::process::Stdio::null(), std::process::Stdio::null()));
-        child = std::process::Command::new(&exe)
+        let mut cmd = std::process::Command::new(&exe);
+        configure_daemon(&mut cmd);
+        child = cmd
             .env("WX_DAEMON_MODE", "1")
             .stdin(std::process::Stdio::null())
             .stdout(stdout_stdio)
@@ -680,4 +683,11 @@ fn send_windows(req: Request) -> Result<Response> {
 
         Ok(resp)
     })
+}
+
+fn configure_daemon(cmd: &mut std::process::Command) {
+    cmd.env_remove("WX_DAEMON_PROFILE");
+    if let Some(name) = crate::config::profile() {
+        cmd.env("WX_DAEMON_PROFILE", name);
+    }
 }

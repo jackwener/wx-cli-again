@@ -255,6 +255,9 @@ fn resolve_keys_path(config_path: &Path, keys_file: &str) -> PathBuf {
 /// 多账号场景下，`auto_detect` 按 mtime 选最新目录可能切到闲置号，
 /// 导致 force 提取时已有密钥全部校验失败、用户误以为密钥丢了。
 fn resolve_db_dir(config_path: &Path) -> Result<PathBuf> {
+    if config::isolated() {
+        return Ok(config::load_config()?.db_dir);
+    }
     if config_path.exists() {
         if let Ok(content) = std::fs::read_to_string(config_path) {
             if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&content) {
@@ -361,7 +364,7 @@ fn drop_privileges_if_sudo() -> Result<()> {
     // 顺便把 raw key 文件的权限也收紧到 0600（旧版默认 0644，世界可读等于泄露）。
     // 这些必须在 setuid 之前做：chown 需要 root，chmod 也只有属主或 root 能改。
     let cli_dir = config::cli_dir();
-    if cli_dir.exists() {
+    if !config::isolated() && cli_dir.exists() {
         let _ = chown_recursive(&cli_dir, uid, gid);
         let _ = tighten_perms(&cli_dir);
     }
@@ -420,6 +423,9 @@ fn drop_privileges_if_sudo() -> Result<()> {
 }
 
 fn find_or_create_config_path() -> std::path::PathBuf {
+    if config::isolated() {
+        return config::cli_dir().join("config.json");
+    }
     // 如果当前工作目录或可执行文件目录已有 config.json，沿用它（支持便携模式）
     if let Ok(cwd) = std::env::current_dir() {
         let p = cwd.join("config.json");

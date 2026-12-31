@@ -22,9 +22,11 @@ pub mod sns_search;
 pub mod stats;
 pub mod timeline;
 pub mod transport;
+mod transcribe;
 pub mod unread;
 pub mod watch;
 
+use std::path::PathBuf;
 use self::output::OutputOpts;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -47,6 +49,9 @@ const MSG_TYPE_HELP: &str = "消息类型过滤 [text|image|voice|video|card|sti
     about = "wx — 微信本地数据 CLI & 原生 MCP 服务"
 )]
 pub struct Cli {
+    /// 独立配置、缓存和 daemon 的账号名称
+    #[arg(long, global = true)]
+    profile: Option<String>,
     /// 返回更重的 freshness/source 元数据（如 per-shard latest、cache modes）
     #[arg(long, global = true)]
     with_meta: bool,
@@ -62,6 +67,33 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 转写单个语音 attachment_id（SILK -> WAV -> whisper.cpp）
+    Transcribe {
+        /// 由 `wx attachments --kind voice` 输出的不透明 ID（base64url 字符串）
+        attachment_id: String,
+        /// whisper.cpp 模型路径；也可用 WX_WHISPER_MODEL
+        #[arg(long, value_name = "PATH")]
+        model: Option<PathBuf>,
+        /// whisper.cpp 的 whisper-cli 路径；默认找 WX_WHISPER_BIN 或 PATH 里的 whisper-cli
+        #[arg(long = "whisper-bin", value_name = "PATH")]
+        whisper_bin: Option<PathBuf>,
+        /// SILK v3 decoder 路径；默认找 WX_SILK_DECODER 或 PATH 里的 silk-decoder/silk_v3_decoder/silk_decoder
+        #[arg(long = "silk-decoder", value_name = "PATH")]
+        silk_decoder: Option<PathBuf>,
+        /// ffmpeg 路径；默认找 WX_FFMPEG 或 PATH 里的 ffmpeg
+        #[arg(long, value_name = "PATH")]
+        ffmpeg: Option<PathBuf>,
+        /// 语音语言，传给 whisper.cpp -l；普通话建议 zh，自动识别用 auto
+        #[arg(short = 'l', long = "language", default_value = "zh")]
+        language: String,
+        /// 保留中间文件（raw/silk/pcm/wav），用于调试转码质量
+        #[arg(long)]
+        keep_temp: bool,
+        /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
+
     /// 初始化：检测数据目录并扫描加密密钥
     Init {
         /// 强制重新扫描（与已有有效密钥合并，不会因部分失败而清空）
@@ -585,6 +617,9 @@ enum Commands {
     },
     /// 把单个 attachment_id 对应的资源（图片/视频/文件/语音）提取写到指定文件路径
     Extract {
+        /// 保留 WXGF 容器，不调用 ffmpeg 转 JPEG
+        #[arg(long)]
+        raw: bool,
         attachment_id: String,
         #[arg(short = 'o', long)]
         output: String,
@@ -1258,6 +1293,7 @@ fn classify_cli_error(msg: &str) -> (&'static str, Option<&'static str>) {
 }
 
 fn dispatch(cli: Cli) -> Result<()> {
+    crate::config::select_profile(cli.profile)?;
     let base_with_meta = cli.with_meta;
     let base_debug_source = cli.debug_source;
     let base_redact = cli.redact;
@@ -1706,12 +1742,32 @@ fn dispatch(cli: Cli) -> Result<()> {
             until,
             json,
         } => attachments::cmd_attachments(chat, kinds, limit, offset, since, until, mk_opts(json)),
+        Commands::Transcribe {
+            attachment_id,
+            model,
+            whisper_bin,
+            silk_decoder,
+            ffmpeg,
+            language,
+            keep_temp,
+            json,
+        } => transcribe::cmd_transcribe(
+            attachment_id,
+            model,
+            whisper_bin,
+            silk_decoder,
+            ffmpeg,
+            language,
+            keep_temp,
+            json,
+        ),
         Commands::Extract {
+            raw,
             attachment_id,
             output,
             overwrite,
             json,
-        } => extract::cmd_extract(attachment_id, output, overwrite, json),
+        } => extract::cmd_extract(attachment_id, output, overwrite, raw, json),
         Commands::Emoji { action } => match action {
             EmojiAction::List {
                 category,

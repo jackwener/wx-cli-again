@@ -290,6 +290,8 @@ pub enum Request {
     },
     /// 提取（解密）单个附件的本体到指定路径
     Extract {
+        #[serde(default)]
+        jpeg: bool,
         /// `Attachments` 返回的不透明 ID
         attachment_id: String,
         /// 写入的绝对路径（daemon 直接写盘，不经 socket 传 binary）

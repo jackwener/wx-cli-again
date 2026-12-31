@@ -120,3 +120,5 @@ mod tests {
         assert_eq!(detect_image_format(&[0, 0, 0, 0]), "bin");
     }
 }
+
+pub mod wxgf;

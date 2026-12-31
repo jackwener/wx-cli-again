@@ -326,3 +326,5 @@ mod tests {
         assert!(!is_biz_msg_db_key("message/biz_message_0_resource.db"));
     }
 }
+
+mod voice_parts;
