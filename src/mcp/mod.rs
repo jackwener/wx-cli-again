@@ -213,7 +213,7 @@ pub fn print_client_config(http_addr: Option<&str>, cfg: &McpConfig) -> Result<(
         .ok()
         .and_then(|p| p.to_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "wx".to_string());
-    let out = if let Some(addr) = http_addr {
+    let mut out = if let Some(addr) = http_addr {
         json!({
             "mcpServers": {
                 "wx-cli": {
@@ -226,7 +226,11 @@ pub fn print_client_config(http_addr: Option<&str>, cfg: &McpConfig) -> Result<(
             }
         })
     } else {
-        let mut args = vec!["mcp".to_string()];
+        let mut args = Vec::new();
+        if let Some(name) = crate::config::profile() {
+            args.extend(["--profile".to_string(), name.to_string()]);
+        }
+        args.push("mcp".to_string());
         if let Some(ref sets) = cfg.toolsets {
             args.push("--toolsets".to_string());
             args.push(sets.join(","));
@@ -246,6 +250,11 @@ pub fn print_client_config(http_addr: Option<&str>, cfg: &McpConfig) -> Result<(
             }
         })
     };
+    if http_addr.is_none() {
+        if let Some(base) = std::env::var_os("WX_CLI_HOME") {
+            out["mcpServers"]["wx-cli"]["env"] = json!({"WX_CLI_HOME": base.into_string().map_err(|_| anyhow::anyhow!("invalid WX_CLI_HOME"))?});
+        }
+    }
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
@@ -1924,6 +1933,7 @@ fn dispatch_tool(
                 }
             };
             let data = map_daemon(transport::send(Request::Extract {
+                jpeg: false,
                 attachment_id,
                 output: out_path.clone(),
                 overwrite,

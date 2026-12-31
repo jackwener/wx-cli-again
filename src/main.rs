@@ -25,6 +25,12 @@ fn main() {
     }
 
     if std::env::var("WX_DAEMON_MODE").is_ok() {
+        if let Some(value) = std::env::var_os("WX_DAEMON_PROFILE") {
+            if let Err(err) = config::select_profile(Some(value.to_string_lossy().into_owned())) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
         daemon::run();
     } else {
         cli::run();

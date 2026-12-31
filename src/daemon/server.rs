@@ -567,10 +567,11 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             }
         }
         Extract {
+            jpeg,
             attachment_id,
             output,
             overwrite,
-        } => match query::q_extract(db, &names_arc, &attachment_id, &output, overwrite).await {
+        } => match query::q_extract(db, &names_arc, &attachment_id, &output, overwrite, jpeg).await {
             Ok(v) => Response::ok(v),
             Err(e) => Response::err(e.to_string()),
         },

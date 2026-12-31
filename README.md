@@ -55,6 +55,25 @@ wx storage summary --top 20
 
 ---
 
+### 多账号与独立目录
+
+`wx --profile work sessions` 使用 `~/.wx-cli/profiles/work/`，配置、缓存、日志、进程锁与 IPC 均按目录区分。账号名限 1–40 个 ASCII 字母、数字、点、下划线或短横线，不能以短横线开头或以点结尾，请避免仅用大小写区分账号。
+
+如需与另一套安装并行运行，设置 `WX_CLI_HOME` 为全新的绝对路径。此时默认配置放在该目录下，命名账号配置放在其 `profiles/<name>/` 下。使用任一隔离选项时，先在对应目录准备 `config.json`，将 `db_dir` 指向该账号的有效绝对路径。不会回退到当前目录、程序目录或最近登录的账号。避免多个账号共用绝对输出路径。生成的 stdio MCP 配置保留账号和目录选择。
+
+### 本机语音转写与图片转换
+
+```bash
+wx --profile work attachments "联系人" --kind voice --json
+wx --profile work transcribe "$VOICE_ID" --model "$MODEL" --language zh --json
+wx --profile work extract "$IMAGE_ID" -o photo.jpg
+wx --profile work extract "$IMAGE_ID" -o original.wxgf --raw
+```
+
+语音转写使用本机 whisper.cpp 模型、whisper-cli、ffmpeg 和 SILK v3 解码器。可指定 `WX_WHISPER_MODEL`、`WX_WHISPER_BIN`、`WX_FFMPEG`、`WX_SILK_DECODER`。工具与模型需自行提供。默认删除临时音频，`--keep-temp` 会保留原始音频和转码文件。仅处理当前媒体查询覆盖的分库（0–3），按会话、消息编号和时间匹配。
+
+命令行 `extract` 默认把 WXGF 转成 JPEG，其他格式保持原样。需要原始容器时使用 `--raw`。转换使用后台进程启动时的 `WX_FFMPEG` 或 PATH。批量导出和 MCP 保持原有行为。
+
 ## 命令总览
 
 | 分类 | 核心命令 | 说明 |

@@ -64,6 +64,14 @@ pub fn load_config() -> Result<Config> {
     let raw: serde_json::Value =
         serde_json::from_str(&content).with_context(|| "config.json 格式错误")?;
 
+    if isolated() {
+        let path = raw["db_dir"].as_str().map(Path::new);
+        anyhow::ensure!(
+            path.is_some_and(|p| p.is_absolute() && p.is_dir()),
+            "请在 {} 配置有效的绝对 db_dir 路径",
+            config_path.display()
+        );
+    }
     let db_dir = raw
         .get("db_dir")
         .and_then(|v| v.as_str())
@@ -113,6 +121,9 @@ pub fn load_config() -> Result<Config> {
 }
 
 fn find_config_file() -> Result<PathBuf> {
+    if crate::config::isolated() {
+        return Ok(cli_dir().join("config.json"));
+    }
     let cwd_dir = std::env::current_dir().ok();
     let exe_dir = std::env::current_exe()
         .ok()
@@ -165,8 +176,79 @@ fn home_config_path(home_dir: &Path) -> PathBuf {
     home_dir.join(".wx-cli").join("config.json")
 }
 
+static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn valid_profile(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 40
+        && !name.ends_with('.')
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !matches!(
+            name.split('.')
+                .next()
+                .unwrap()
+                .to_ascii_uppercase()
+                .as_str(),
+            "CON"
+                | "AUX"
+                | "PRN"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+}
+
+pub fn isolated() -> bool {
+    profile().is_some() || std::env::var_os("WX_CLI_HOME").is_some()
+}
+
+pub fn select_profile(name: Option<String>) -> Result<()> {
+    if let Some(base) = std::env::var_os("WX_CLI_HOME") {
+        anyhow::ensure!(
+            Path::new(&base).is_absolute(),
+            "WX_CLI_HOME must be absolute"
+        );
+    }
+    if let Some(name) = name {
+        anyhow::ensure!(valid_profile(&name), "invalid profile name");
+        PROFILE
+            .set(name)
+            .map_err(|_| anyhow::anyhow!("profile already set"))?;
+    }
+    Ok(())
+}
+
+pub fn profile() -> Option<&'static str> {
+    PROFILE.get().map(String::as_str)
+}
+
 pub fn cli_dir() -> PathBuf {
-    cli_home_dir().join(".wx-cli")
+    let base = std::env::var_os("WX_CLI_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cli_home_dir().join(".wx-cli"));
+    match profile() {
+        Some(name) => base.join("profiles").join(name),
+        None => base,
+    }
 }
 
 fn cli_home_dir() -> PathBuf {
@@ -218,6 +300,13 @@ pub fn windows_pipe_name() -> String {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
+    if isolated() {
+        let name = cli_dir().to_string_lossy().into_owned();
+        return format!(
+            "wx-cli-daemon-{:x}",
+            md5::compute(format!("{user}:{}", name.to_ascii_lowercase()))
+        );
+    }
     if user.is_empty() {
         "wx-cli-daemon".to_string()
     } else {
