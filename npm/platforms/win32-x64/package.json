@@ -14,5 +14,10 @@
   "license": "Apache-2.0",
   "publishConfig": {
     "access": "public"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jackwener/wx-cli-again"
+  },
+  "homepage": "https://github.com/jackwener/wx-cli-again#readme"
 }
