@@ -3488,6 +3488,22 @@ mod type_fields_tests {
     }
 
     #[test]
+    fn document_xml_accepts_group_cdata_and_requires_checksum() {
+        use super::parse_document_info;
+        let xml = "user:\n<msg><appmsg><type>6</type><title><![CDATA[测试.docx]]></title><appattach><totallen>123</totallen></appattach><md5>0123456789ABCDEF0123456789ABCDEF</md5></appmsg></msg>";
+        let doc = parse_document_info(xml).unwrap();
+        assert_eq!(doc.filename, "测试.docx");
+        let nested = xml
+            .replace("</appattach><md5>", "<md5>")
+            .replace("</md5>", "</md5></appattach>");
+        assert_eq!(parse_document_info(&nested).unwrap().md5, doc.md5);
+        assert_eq!(doc.size, 123);
+        assert_eq!(doc.md5, "0123456789abcdef0123456789abcdef");
+        assert!(parse_document_info(&xml.replace("0123456789ABCDEF", "")).is_err());
+        assert!(parse_document_info(&xml.replace("<type>6", "<type>57")).is_err());
+    }
+
+    #[test]
     fn appmsg_type_from_xml() {
         let xml = r#"<msg><appmsg><type>57</type><title>hi</title></appmsg></msg>"#;
         assert_eq!(appmsg_type_code(xml), Some(57));
@@ -6453,10 +6469,70 @@ pub async fn q_attachments(
     }))
 }
 
+fn parse_document_info(content: &str) -> Result<crate::attachment::resolver::DocumentInfo> {
+    let xml = strip_group_prefix(content);
+    let tree = Document::parse(xml.trim()).context("无法解析文档消息 XML")?;
+    let app = xml_child(tree.root_element(), "appmsg").context("缺少 appmsg")?;
+    anyhow::ensure!(
+        xml_text(xml_child(app, "type")).as_deref() == Some("6"),
+        "不是文档消息"
+    );
+    let att = xml_child(app, "appattach").context("缺少 appattach")?;
+    let filename = xml_text(xml_child(app, "title")).context("缺少文档名")?;
+    let md5 = xml_text(xml_child(app, "md5"))
+        .or_else(|| xml_text(xml_child(att, "md5")))
+        .context("文档消息没有 MD5，无法核对原件")?
+        .to_ascii_lowercase();
+    anyhow::ensure!(
+        md5.len() == 32 && md5.bytes().all(|b| b.is_ascii_hexdigit()),
+        "文档 MD5 无效"
+    );
+    let size = xml_text(xml_child(att, "totallen"))
+        .context("缺少文档大小")?
+        .parse()?;
+    Ok(crate::attachment::resolver::DocumentInfo {
+        filename,
+        md5,
+        size,
+    })
+}
+
+async fn document_info(
+    db: &DbCache,
+    names: &Names,
+    id: &crate::attachment::AttachmentId,
+) -> Result<crate::attachment::resolver::DocumentInfo> {
+    use rusqlite::OptionalExtension;
+    let ts = id.create_time;
+    let (shards, _) = find_msg_shards(db, names, &id.chat, Some(ts), Some(ts)).await?;
+    for shard in shards {
+        let Some((conn, _)) = db.open_query_conn(&shard.rel_key).await? else {
+            continue;
+        };
+        let sql = format!(
+            "SELECT message_content, WCDB_CT_message_content FROM [{}]
+            WHERE local_id=?1 AND create_time=?2 AND (local_type & 4294967295)=49",
+            shard.table
+        );
+        let content = conn
+            .query_row(&sql, [id.local_id, ts], |row| {
+                Ok(decompress_message(
+                    &get_content_bytes(row, 0),
+                    row.get(1).unwrap_or(0),
+                ))
+            })
+            .optional()?;
+        if let Some(content) = content {
+            return parse_document_info(&content);
+        }
+    }
+    anyhow::bail!("未找到对应的原始文档消息，无法核对附件")
+}
+
 /// 解码 attachment_id → 查 message_resource.db → 找本地 .dat → 解密 → 写盘。
 pub async fn q_extract(
     db: &DbCache,
-    _names: &Names,
+    names: &Names,
     attachment_id: &str,
     output: &str,
     overwrite: bool,
@@ -6547,6 +6623,12 @@ pub async fn q_extract(
         return Ok(report);
     }
 
+    let document = if id.kind == crate::attachment::AttachmentKind::File {
+        Some(document_info(db, names, &id).await?)
+    } else {
+        None
+    };
+
     // 1) 拿 message_resource.db + 可选 hardlink.db
     let resource_path = db
         .get("message/message_resource.db")
@@ -6574,7 +6656,7 @@ pub async fn q_extract(
             &resource_path2,
             hardlink_path2.as_deref(),
             &wxchat_base2,
-            None,
+            document.as_ref(),
         )?;
 
         if id_for_task.kind != crate::attachment::AttachmentKind::Image {
