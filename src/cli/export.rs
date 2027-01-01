@@ -34,7 +34,9 @@ pub fn cmd_export(
 
     // Incremental checkpoint support: load previous latest timestamp from `<output>.state.json`
     let state_path = if incremental {
-        output.as_ref().map(|o| PathBuf::from(format!("{}.state.json", o)))
+        output
+            .as_ref()
+            .map(|o| PathBuf::from(format!("{}.state.json", o)))
     } else {
         None
     };
@@ -65,7 +67,9 @@ pub fn cmd_export(
         since: since_ts,
         until: until_ts,
         after_ts: None,
+        after_local_id: None,
         before_ts: None,
+        before_local_id: None,
         msg_type: None,
         with_meta,
         debug_source,
@@ -121,7 +125,10 @@ pub fn cmd_export(
                     std::fs::create_dir_all(parent)?;
                 }
             }
-            if incremental && Path::new(path).exists() && matches!(format.as_str(), "jsonl" | "txt" | "markdown" | "obsidian") {
+            if incremental
+                && Path::new(path).exists()
+                && matches!(format.as_str(), "jsonl" | "txt" | "markdown" | "obsidian")
+            {
                 use std::io::Write;
                 let mut f = std::fs::OpenOptions::new().append(true).open(path)?;
                 if !text.is_empty() {
@@ -199,7 +206,11 @@ pub fn cmd_export_batch(
             with_meta: false,
             debug_source: false,
         })?;
-        for s in resp.data["sessions"].as_array().cloned().unwrap_or_default() {
+        for s in resp.data["sessions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
             if let Some(u) = s["username"].as_str() {
                 chat_list.push(u.to_string());
             }
@@ -287,7 +298,10 @@ pub fn format_export_payload(
         )),
         "txt" => {
             let group_str = if is_group { "[群]" } else { "" };
-            let mut lines = vec![format!("=== {}{} ({} 条) ===\n", chat_name, group_str, count)];
+            let mut lines = vec![format!(
+                "=== {}{} ({} 条) ===\n",
+                chat_name, group_str, count
+            )];
             if let Some(warn) = warning_block_text(raw_resp) {
                 lines.push(warn);
                 lines.push(String::new());
@@ -410,7 +424,12 @@ fn render_obsidian_markdown(
         }
         let sender = m["sender"].as_str().unwrap_or("消息");
         let content = m["content"].as_str().unwrap_or("");
-        out.push_str(&format!("- `{}` **{}**: {}\n", time, sender, content.replace('\n', "\n  ")));
+        out.push_str(&format!(
+            "- `{}` **{}**: {}\n",
+            time,
+            sender,
+            content.replace('\n', "\n  ")
+        ));
         let key = format!(
             "{}:{}",
             m["local_id"].as_i64().unwrap_or(0),
@@ -559,9 +578,19 @@ mod tests {
             "type": "文本",
             "content": "测试内容"
         })];
-        let jsonl = format_export_payload("jsonl", "测试", false, &msgs, &json!({}), &HashMap::new()).unwrap();
+        let jsonl =
+            format_export_payload("jsonl", "测试", false, &msgs, &json!({}), &HashMap::new())
+                .unwrap();
         assert_eq!(jsonl.lines().count(), 1);
-        let obs = format_export_payload("obsidian", "测试", false, &msgs, &json!({}), &HashMap::new()).unwrap();
+        let obs = format_export_payload(
+            "obsidian",
+            "测试",
+            false,
+            &msgs,
+            &json!({}),
+            &HashMap::new(),
+        )
+        .unwrap();
         assert!(obs.contains("type: wechat-chat"));
         assert!(obs.contains("## 2026-12-20"));
     }

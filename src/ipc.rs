@@ -27,12 +27,16 @@ pub enum Request {
         since: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         until: Option<i64>,
-        /// 游标：create_time < after_ts（向更旧翻页，传上一页最旧一条的 timestamp）
+        /// 游标：create_time < after_ts（向更旧翻页，传上一页最旧一条的 timestamp 或复合游标）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_ts: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_local_id: Option<i64>,
         /// 游标：create_time > before_ts（向更新翻页）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before_ts: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_local_id: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         msg_type: Option<i64>,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -187,6 +191,9 @@ pub enum Request {
         /// None 表示首次运行，会返回 new_state 供下次使用
         #[serde(skip_serializing_if = "Option::is_none")]
         state: Option<HashMap<String, i64>>,
+        /// 可选复合游标（username -> "ts:local_id"），避免同秒多条消息或截断边界漏消息
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursors: Option<HashMap<String, String>>,
         #[serde(default = "default_limit_200")]
         limit: usize,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -310,6 +317,10 @@ pub enum Request {
         until: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_ts: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_local_id: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         msg_type: Option<i64>,
         #[serde(default, skip_serializing_if = "is_false")]

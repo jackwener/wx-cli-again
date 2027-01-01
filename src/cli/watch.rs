@@ -37,29 +37,59 @@ fn recall_archive_file() -> PathBuf {
     crate::config::cli_dir().join("recall_archive.jsonl")
 }
 
+#[cfg(test)]
 fn load_state_from(path: &Path) -> HashMap<String, i64> {
+    load_state_with_cursors_from(path).0
+}
+
+fn load_state_with_cursors_from(path: &Path) -> (HashMap<String, i64>, HashMap<String, String>) {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return HashMap::new();
+        return (HashMap::new(), HashMap::new());
     };
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
-        return HashMap::new();
+        return (HashMap::new(), HashMap::new());
     };
-    v.get("sessions")
+    let sessions = v
+        .get("sessions")
         .and_then(|s| s.as_object())
         .map(|m| {
             m.iter()
                 .filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t)))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let cursors = v
+        .get("cursors")
+        .and_then(|c| c.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    (sessions, cursors)
+}
+
+#[cfg(test)]
+fn save_state_to(path: &Path, map: &HashMap<String, i64>) -> Result<()> {
+    save_state_with_cursors_to(path, map, &HashMap::new())
 }
 
 /// Atomic state persistence (temp file + rename) so Ctrl+C mid-write never corrupts `watch_state.json`.
-fn save_state_to(path: &Path, map: &HashMap<String, i64>) -> Result<()> {
+fn save_state_with_cursors_to(
+    path: &Path,
+    map: &HashMap<String, i64>,
+    cursors: &HashMap<String, String>,
+) -> Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    let payload = serde_json::to_string_pretty(&json!({ "sessions": map }))?;
+    let body = if cursors.is_empty() {
+        json!({ "sessions": map })
+    } else {
+        json!({ "sessions": map, "cursors": cursors })
+    };
+    let payload = serde_json::to_string_pretty(&body)?;
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, &payload)?;
     if let Err(err) = std::fs::rename(&tmp, path) {
@@ -218,9 +248,7 @@ impl SessionWatcher {
                         data: 0,
                         udata: std::ptr::null_mut(),
                     };
-                    let rc = unsafe {
-                        libc::kevent(kq, std::ptr::null(), 0, &mut ev, 1, &ts)
-                    };
+                    let rc = unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut ev, 1, &ts) };
                     if rc > 0 {
                         if (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME)) != 0
                             || self.watched_fds.len() < 3
@@ -296,9 +324,8 @@ impl SessionWatcher {
                 data: 0,
                 udata: std::ptr::null_mut(),
             };
-            let rc = unsafe {
-                libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null())
-            };
+            let rc =
+                unsafe { libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
             if rc < 0 {
                 unsafe {
                     libc::close(fd);
@@ -609,7 +636,7 @@ impl RecallArchive {
 pub fn cmd_watch(opts: WatchOpts) -> Result<()> {
     let interval = Duration::from_millis(opts.interval_ms.max(200));
     let state_path = state_file();
-    let mut state = load_state_from(&state_path);
+    let (mut state, mut cursors) = load_state_with_cursors_from(&state_path);
     let mut watcher = SessionWatcher::new(session_dir_from_config());
     let mut last_sig = watcher.signature();
     let mut recall_archive = if opts.archive_recalls {
@@ -638,6 +665,7 @@ pub fn cmd_watch(opts: WatchOpts) -> Result<()> {
     if state.is_empty() {
         let resp = transport::send(Request::NewMessages {
             state: None,
+            cursors: None,
             limit: opts.limit,
             with_meta: false,
             debug_source: false,
@@ -647,7 +675,17 @@ pub fn cmd_watch(opts: WatchOpts) -> Result<()> {
                 .iter()
                 .filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t)))
                 .collect();
-            let _ = save_state_to(&state_path, &state);
+            cursors = resp
+                .data
+                .get("new_cursors")
+                .and_then(|v| v.as_object())
+                .map(|c| {
+                    c.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = save_state_with_cursors_to(&state_path, &state, &cursors);
             eprintln!("已建立 baseline（{} 会话），等待新消息…", state.len());
         }
     }
@@ -663,6 +701,7 @@ pub fn cmd_watch(opts: WatchOpts) -> Result<()> {
         // 偶发错误（daemon 重启中 / 单次查询失败）不应带崩整个 watch 循环
         let resp = match transport::send(Request::NewMessages {
             state: Some(state.clone()),
+            cursors: (!cursors.is_empty()).then(|| cursors.clone()),
             limit: opts.limit,
             with_meta: false,
             debug_source: false,
@@ -679,7 +718,17 @@ pub fn cmd_watch(opts: WatchOpts) -> Result<()> {
                 .iter()
                 .filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t)))
                 .collect();
-            let _ = save_state_to(&state_path, &state);
+            cursors = resp
+                .data
+                .get("new_cursors")
+                .and_then(|v| v.as_object())
+                .map(|c| {
+                    c.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = save_state_with_cursors_to(&state_path, &state, &cursors);
         }
 
         let raw_arr = resp
@@ -779,6 +828,22 @@ mod tests {
     }
 
     #[test]
+    fn atomic_state_with_cursors_roundtrip() {
+        let dir = temp_test_dir("state-cursors");
+        let path = dir.join("watch_state.json");
+        let mut map = HashMap::new();
+        map.insert("123@chatroom".into(), 1735500123);
+        let mut cursors = HashMap::new();
+        cursors.insert("123@chatroom".into(), "1735500123:4195".into());
+
+        save_state_with_cursors_to(&path, &map, &cursors).unwrap();
+        let (loaded_map, loaded_cursors) = load_state_with_cursors_from(&path);
+        assert_eq!(loaded_map, map);
+        assert_eq!(loaded_cursors, cursors);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn session_signature_detects_size_change() {
         let dir = temp_test_dir("sig");
         let wal = dir.join("session.db-wal");
@@ -801,10 +866,18 @@ mod tests {
             "content": "hello"
         });
         assert!(matches_watch_filters(&group_msg, &[], &[]));
-        assert!(matches_watch_filters(&group_msg, &["rust".into()], &["group".into()]));
+        assert!(matches_watch_filters(
+            &group_msg,
+            &["rust".into()],
+            &["group".into()]
+        ));
         assert!(!matches_watch_filters(&group_msg, &[], &["private".into()]));
         assert!(!matches_watch_filters(&group_msg, &["Alice".into()], &[]));
-        assert!(matches_watch_filters(&group_msg, &["123@chatroom".into()], &["all".into()]));
+        assert!(matches_watch_filters(
+            &group_msg,
+            &["123@chatroom".into()],
+            &["all".into()]
+        ));
     }
 
     #[test]
