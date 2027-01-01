@@ -224,6 +224,13 @@ impl DbCache {
         )
     }
 
+    /// 加密源及其 WAL 的 `(db_mtime, wal_mtime)` 签名，用于轻量检测源文件变更。
+    pub fn source_mtime_sig(&self, rel_key: &str) -> (u64, u64) {
+        let db_path = self.source_path(rel_key);
+        let wal_path = wal_path_for(&db_path);
+        (mtime_nanos(&db_path), mtime_nanos(&wal_path))
+    }
+
     pub fn key_hex(&self, rel_key: &str) -> Option<String> {
         self.all_keys
             .read()

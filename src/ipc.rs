@@ -64,6 +64,8 @@ pub enum Request {
         label: Option<String>,
         #[serde(default = "default_limit_50")]
         limit: usize,
+        #[serde(default, skip_serializing_if = "is_false")]
+        friends_only: bool,
     },
     /// 联系人标签列表
     Labels,
