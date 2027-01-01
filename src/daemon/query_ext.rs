@@ -11,9 +11,9 @@ use super::cache::DbCache;
 use super::query::{
     add_sender_identity, appmsg_type_code, appmsg_url_for_message, attach_type_fields,
     chat_type_of, decompress_message, find_msg_shards, fmt_content, fmt_content_with_voice,
-    fmt_time, fmt_type, get_content_bytes, load_group_nicknames, load_id2u, q_sessions,
-    resolve_chat_strict, resolve_message_sender, sender_label, sender_username, type_code,
-    type_id, Names,
+    fmt_time, fmt_type, get_content_bytes, is_builtin_contact, load_group_nicknames, load_id2u,
+    q_sessions, resolve_chat_strict, resolve_message_sender, sender_label, sender_username,
+    type_code, type_id, ContactSearch, Names,
 };
 
 /// Decode a protobuf varint starting at `offset`.
@@ -253,13 +253,15 @@ pub async fn q_labels(db: &DbCache, names: &Names) -> Result<Value> {
     Ok(result)
 }
 
-/// Enhanced contacts query supporting optional `--label` filter and enriching `labels` + `signature`.
+/// Enhanced contacts query supporting optional `--friends`, `--label`,
+/// WeChat alias/nickname/pinyin/description/signature search, and enriching `alias`/`nickname`/`description`/`labels`/`signature`.
 pub async fn q_contacts_filtered(
     db: &DbCache,
     names: &Names,
     query: Option<&str>,
     label: Option<&str>,
     limit: usize,
+    friends_only: bool,
 ) -> Result<Value> {
     let contact_p = db.get("contact/contact.db").await.ok().flatten();
     let (label_names, per_contact) = if let Some(p) = contact_p {
@@ -275,12 +277,18 @@ pub async fn q_contacts_filtered(
     };
 
     let label_filter = label.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let needle = query.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let empty_fields = ContactSearch::default();
 
     let mut contacts: Vec<Value> = names
         .map
         .iter()
         .filter(|(u, _)| chat_type_of(u, names) == "private")
+        .filter(|(u, _)| {
+            !friends_only || (names.friend_usernames.contains(*u) && !is_builtin_contact(u))
+        })
         .filter_map(|(u, d)| {
+            let fields = names.contact_search.get(u).unwrap_or(&empty_fields);
             let (lids, sig) = per_contact
                 .get(u)
                 .cloned()
@@ -303,10 +311,37 @@ pub async fn q_contacts_filtered(
                 }
             }
 
+            if let Some(ref low) = needle {
+                let values = [
+                    u.as_str(),
+                    d.as_str(),
+                    fields.alias.as_str(),
+                    fields.nickname.as_str(),
+                    fields.nickname_pinyin.as_str(),
+                    fields.remark_pinyin.as_str(),
+                    fields.nickname_pinyin_initial.as_str(),
+                    fields.remark_pinyin_initial.as_str(),
+                    fields.description.as_str(),
+                    sig.as_str(),
+                ];
+                if !values.iter().any(|s| s.to_lowercase().contains(low)) {
+                    return None;
+                }
+            }
+
             let mut row = json!({
                 "username": u,
                 "display": d,
             });
+            if !fields.alias.is_empty() {
+                row["alias"] = json!(fields.alias);
+            }
+            if !fields.nickname.is_empty() && fields.nickname != *d {
+                row["nickname"] = json!(fields.nickname);
+            }
+            if !fields.description.is_empty() {
+                row["description"] = json!(fields.description);
+            }
             if !lnames.is_empty() {
                 row["labels"] = json!(lnames);
             }
@@ -316,24 +351,6 @@ pub async fn q_contacts_filtered(
             Some(row)
         })
         .collect();
-
-    if let Some(q) = query {
-        let low = q.to_lowercase();
-        contacts.retain(|c| {
-            c["display"]
-                .as_str()
-                .map(|s| s.to_lowercase().contains(&low))
-                .unwrap_or(false)
-                || c["username"]
-                    .as_str()
-                    .map(|s| s.to_lowercase().contains(&low))
-                    .unwrap_or(false)
-                || c["signature"]
-                    .as_str()
-                    .map(|s| s.to_lowercase().contains(&low))
-                    .unwrap_or(false)
-        });
-    }
 
     contacts.sort_by(|a, b| {
         a["display"]

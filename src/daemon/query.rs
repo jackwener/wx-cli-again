@@ -46,11 +46,29 @@ pub fn chat_type_of(username: &str, names: &Names) -> &'static str {
     "private"
 }
 
+/// 联系人搜索扩展字段（来自 `contact/contact.db`）
+#[derive(Clone, Default)]
+pub(crate) struct ContactSearch {
+    pub(crate) nickname: String,
+    pub(crate) alias: String,
+    pub(crate) nickname_pinyin: String,
+    pub(crate) remark_pinyin: String,
+    pub(crate) nickname_pinyin_initial: String,
+    pub(crate) remark_pinyin_initial: String,
+    pub(crate) description: String,
+}
+
 /// 联系人名称缓存
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Names {
+    pub(crate) contact_search: HashMap<String, ContactSearch>,
+    pub friend_usernames: HashSet<String>,
+    /// `contact/contact.db` 与 `-wal` 的 mtime 签名，用于自动感知联系人库变更
+    pub contact_mtime_sig: (u64, u64),
     /// username -> display_name
     pub map: HashMap<String, String>,
+    /// encrypt_username（如 v3_...@stranger）-> username，用于朋友圈陌生人作者反查显示名
+    pub(crate) encrypt_to_uname: HashMap<String, String>,
     /// md5(username) -> username（用于从 Msg_<md5> 表名反推联系人）
     pub md5_to_uname: HashMap<String, String>,
     /// 消息 DB 的相对路径列表（message/message_N.db）
@@ -72,10 +90,15 @@ pub(crate) struct MessageShard {
 
 impl Names {
     pub fn display(&self, username: &str) -> String {
-        self.map
-            .get(username)
-            .cloned()
-            .unwrap_or_else(|| username.to_string())
+        if let Some(d) = self.map.get(username) {
+            return d.clone();
+        }
+        if let Some(real_uname) = self.encrypt_to_uname.get(username) {
+            if let Some(d) = self.map.get(real_uname) {
+                return d.clone();
+            }
+        }
+        username.to_string()
     }
 
     /// 是否被微信官方标了认证/服务号 flag。未在 contact 表中的 username 返回 false。
@@ -246,38 +269,83 @@ async fn session_last_timestamp(db: &DbCache, username: &str) -> Option<i64> {
 
 /// 加载联系人缓存（从 contact/contact.db）
 pub async fn load_names(db: &DbCache) -> Result<Names> {
+    // 先记录源文件 mtime 签名，再读取；若读取期间微信写入新变更，下次请求会检测到更新。
+    let contact_mtime_sig = db.source_mtime_sig("contact/contact.db");
     let path = db.get("contact/contact.db").await?;
     let mut map = HashMap::new();
+    let mut encrypt_to_uname = HashMap::new();
     let mut verify_flags: HashMap<String, i64> = HashMap::new();
+    let mut friend_usernames = HashSet::new();
+    let mut contact_search = HashMap::new();
     if let Some(p) = path {
         let p2 = p.clone();
-        let rows: Vec<(String, String, String, i64)> = tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&p2).context("打开 contact.db 失败")?;
-            let mut stmt =
-                conn.prepare("SELECT username, nick_name, remark, verify_flag FROM contact")?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1).unwrap_or_default(),
-                        row.get::<_, String>(2).unwrap_or_default(),
-                        row.get::<_, i64>(3).unwrap_or(0),
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok::<_, anyhow::Error>(rows)
-        })
-        .await??;
+        let rows: Vec<(String, ContactSearch, String, i64, bool, String)> =
+            tokio::task::spawn_blocking(move || {
+                let conn = Connection::open(&p2).context("打开 contact.db 失败")?;
+                let full_sql = "SELECT username, nick_name, remark, verify_flag,
+                        (flag & 1) != 0 AND delete_flag = 0, alias, quan_pin, remark_quan_pin,
+                        pin_yin_initial, remark_pin_yin_initial, encrypt_username, description
+                    FROM contact";
+                if let Ok(mut stmt) = conn.prepare(full_sql) {
+                    let rows = stmt
+                        .query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                ContactSearch {
+                                    nickname: row.get(1).unwrap_or_default(),
+                                    alias: row.get(5).unwrap_or_default(),
+                                    nickname_pinyin: row.get(6).unwrap_or_default(),
+                                    remark_pinyin: row.get(7).unwrap_or_default(),
+                                    nickname_pinyin_initial: row.get(8).unwrap_or_default(),
+                                    remark_pinyin_initial: row.get(9).unwrap_or_default(),
+                                    description: row.get(11).unwrap_or_default(),
+                                },
+                                row.get::<_, String>(2).unwrap_or_default(),
+                                row.get::<_, i64>(3).unwrap_or(0),
+                                row.get::<_, i64>(4).unwrap_or(0) != 0,
+                                row.get::<_, String>(10).unwrap_or_default(),
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    return Ok::<_, anyhow::Error>(rows);
+                }
+                let mut stmt =
+                    conn.prepare("SELECT username, nick_name, remark, verify_flag FROM contact")?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            ContactSearch {
+                                nickname: row.get(1).unwrap_or_default(),
+                                ..Default::default()
+                            },
+                            row.get::<_, String>(2).unwrap_or_default(),
+                            row.get::<_, i64>(3).unwrap_or(0),
+                            false,
+                            String::new(),
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, anyhow::Error>(rows)
+            })
+            .await??;
 
-        for (uname, nick, remark, vf) in rows {
+        for (uname, search_fields, remark, vf, is_friend, encrypt_uname) in rows {
             let display = if !remark.is_empty() {
                 remark
-            } else if !nick.is_empty() {
-                nick
+            } else if !search_fields.nickname.is_empty() {
+                search_fields.nickname.clone()
             } else {
                 uname.clone()
             };
             verify_flags.insert(uname.clone(), vf);
+            if is_friend {
+                friend_usernames.insert(uname.clone());
+            }
+            if !encrypt_uname.is_empty() {
+                encrypt_to_uname.insert(encrypt_uname, uname.clone());
+            }
+            contact_search.insert(uname.clone(), search_fields);
             map.insert(uname, display);
         }
     }
@@ -328,7 +396,11 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         .collect();
 
     Ok(Names {
+        contact_search,
+        friend_usernames,
+        contact_mtime_sig,
         map,
+        encrypt_to_uname,
         md5_to_uname,
         msg_db_keys: Vec::new(),
         biz_msg_db_keys: Vec::new(),
@@ -1358,18 +1430,63 @@ pub(crate) enum ResolveOutcome {
     Ambiguous(Vec<(String, String)>),
 }
 
+/// 一些微信内置账号也带有好友标记，按 `--friends` 过滤时排除。
+pub(crate) fn is_builtin_contact(username: &str) -> bool {
+    matches!(
+        username,
+        "filehelper"
+            | "weixin"
+            | "fmessage"
+            | "medianote"
+            | "floatbottle"
+            | "newsapp"
+            | "weibo"
+            | "qqmail"
+            | "tmessage"
+            | "qmessage"
+            | "qqsync"
+            | "qqfriend"
+            | "feedsapp"
+            | "voiceinputapp"
+            | "masssendapp"
+            | "notification_messages"
+    )
+}
+
+fn is_preferred_chat(username: &str, names: &Names) -> bool {
+    names.friend_usernames.contains(username) || username.contains("@chatroom")
+}
+
 /// 严格联系人解析：
-/// - 精确 username（或在 `names.map` / `@chatroom` / `wxid_`）直接命中；
-/// - 显示名精确匹配唯一 → 命中；精确匹配多人 → 返回 `Ambiguous`；
-/// - 模糊包含匹配唯一 → 命中；模糊匹配多人 → 返回 `Ambiguous`（拒绝静默猜人）。
+/// - 精确 username（`names.map`）直接命中；
+/// - 精确微信号 `alias`（忽略大小写）唯一命中；重复 `alias` 返回 `Ambiguous`；
+/// - `@chatroom` / `wxid_` 原始标识直接命中；
+/// - 显示名精确匹配唯一 → 命中；多人时若恰好 1 个是好友/群聊则优先命中，否则返回 `Ambiguous`；
+/// - 模糊包含匹配唯一 → 命中；多人时若恰好 1 个是好友/群聊则优先命中，否则返回 `Ambiguous`（拒绝静默猜人）。
 pub(crate) fn resolve_username_checked(chat_name: &str, names: &Names) -> ResolveOutcome {
-    if names.map.contains_key(chat_name)
-        || chat_name.contains("@chatroom")
-        || chat_name.starts_with("wxid_")
-    {
+    if names.map.contains_key(chat_name) {
         return ResolveOutcome::Matched(chat_name.to_string());
     }
     let low = chat_name.to_lowercase();
+
+    let mut alias_matches: Vec<(String, String)> = names
+        .contact_search
+        .iter()
+        .filter(|(_, fields)| !fields.alias.is_empty() && fields.alias.to_lowercase() == low)
+        .map(|(uname, _)| (uname.clone(), names.display(uname)))
+        .collect();
+    alias_matches.sort_by(|a, b| a.0.cmp(&b.0));
+    if alias_matches.len() == 1 {
+        return ResolveOutcome::Matched(alias_matches.into_iter().next().unwrap().0);
+    }
+    if alias_matches.len() > 1 {
+        return ResolveOutcome::Ambiguous(alias_matches);
+    }
+
+    if chat_name.contains("@chatroom") || chat_name.starts_with("wxid_") {
+        return ResolveOutcome::Matched(chat_name.to_string());
+    }
+
     let mut exact: Vec<(String, String)> = names
         .map
         .iter()
@@ -1381,6 +1498,14 @@ pub(crate) fn resolve_username_checked(chat_name: &str, names: &Names) -> Resolv
         return ResolveOutcome::Matched(exact.into_iter().next().unwrap().0);
     }
     if exact.len() > 1 {
+        let mut preferred: Vec<(String, String)> = exact
+            .iter()
+            .filter(|(u, _)| is_preferred_chat(u, names))
+            .cloned()
+            .collect();
+        if preferred.len() == 1 {
+            return ResolveOutcome::Matched(preferred.remove(0).0);
+        }
         return ResolveOutcome::Ambiguous(exact);
     }
 
@@ -1394,7 +1519,17 @@ pub(crate) fn resolve_username_checked(chat_name: &str, names: &Names) -> Resolv
     match candidates.len() {
         0 => ResolveOutcome::NotFound,
         1 => ResolveOutcome::Matched(candidates.into_iter().next().unwrap().0),
-        _ => ResolveOutcome::Ambiguous(candidates),
+        _ => {
+            let mut preferred: Vec<(String, String)> = candidates
+                .iter()
+                .filter(|(u, _)| is_preferred_chat(u, names))
+                .cloned()
+                .collect();
+            if preferred.len() == 1 {
+                return ResolveOutcome::Matched(preferred.remove(0).0);
+            }
+            ResolveOutcome::Ambiguous(candidates)
+        }
     }
 }
 
@@ -3627,13 +3762,7 @@ mod history_empty_tests {
     }
 
     fn empty_names() -> Names {
-        Names {
-            map: HashMap::new(),
-            md5_to_uname: HashMap::new(),
-            msg_db_keys: Vec::new(),
-            biz_msg_db_keys: Vec::new(),
-            verify_flags: HashMap::new(),
-        }
+        Names::default()
     }
 
     #[tokio::test]
@@ -7602,10 +7731,7 @@ mod sns_tests {
                 ("wxid_hust".into(), "华科 文杰".into()),
                 ("wxid_unique".into(), "张三".into()),
             ]),
-            md5_to_uname: HashMap::new(),
-            msg_db_keys: Vec::new(),
-            biz_msg_db_keys: Vec::new(),
-            verify_flags: HashMap::new(),
+            ..Default::default()
         };
 
         // 模糊命中多个联系人必须返回 Ambiguous，绝不静默挑名字最短的
@@ -7633,6 +7759,61 @@ mod sns_tests {
             resolve_username_checked("张", &names),
             ResolveOutcome::Matched("wxid_unique".into())
         );
+    }
+
+    #[test]
+    fn resolve_username_checked_supports_alias_friend_priority_and_encrypt_display() {
+        let names = Names {
+            map: HashMap::from([
+                ("wxid_friend".into(), "小王".into()),
+                ("wxid_stranger".into(), "小王".into()),
+                ("wxid_dup1".into(), "甲".into()),
+                ("wxid_dup2".into(), "乙".into()),
+            ]),
+            friend_usernames: HashSet::from(["wxid_friend".into()]),
+            encrypt_to_uname: HashMap::from([("v3_enc@stranger".into(), "wxid_friend".into())]),
+            contact_search: HashMap::from([
+                (
+                    "wxid_friend".into(),
+                    ContactSearch {
+                        alias: "WangWeiXin".into(),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "wxid_dup1".into(),
+                    ContactSearch {
+                        alias: "same_alias".into(),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "wxid_dup2".into(),
+                    ContactSearch {
+                        alias: "SAME_ALIAS".into(),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        // 精确微信号匹配（忽略大小写）
+        assert_eq!(
+            resolve_username_checked("wangweixin", &names),
+            ResolveOutcome::Matched("wxid_friend".into())
+        );
+        // 重复微信号返回 Ambiguous
+        assert!(matches!(
+            resolve_username_checked("same_alias", &names),
+            ResolveOutcome::Ambiguous(c) if c.len() == 2
+        ));
+        // 同名时唯一好友优先
+        assert_eq!(
+            resolve_username_checked("小王", &names),
+            ResolveOutcome::Matched("wxid_friend".into())
+        );
+        // encrypt_username 反查显示名
+        assert_eq!(names.display("v3_enc@stranger"), "小王");
     }
 
     #[test]

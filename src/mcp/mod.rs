@@ -1554,10 +1554,15 @@ fn dispatch_tool(
             let query = get_str("query");
             let label = get_str("label");
             let limit = get_u("limit", 50);
+            let friends_only = args
+                .get("friends_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let data = map_daemon(transport::send(Request::Contacts {
                 query,
                 label,
                 limit,
+                friends_only,
             }))?;
             Ok(ToolOutput::Json(data))
         }

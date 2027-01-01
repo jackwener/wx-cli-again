@@ -170,29 +170,75 @@ async fn handle_connection_windows(
     Ok(())
 }
 
+const CONTACT_REL: &str = "contact/contact.db";
+
+/// 检测 `contact.db` / `-wal` mtime 变更，如有变化则自动刷新联系人缓存。
+async fn current_names(
+    db: &DbCache,
+    names: &tokio::sync::RwLock<Arc<Names>>,
+) -> Arc<Names> {
+    let current = {
+        let guard = names.read().await;
+        Arc::clone(&*guard)
+    };
+    let live_sig = db.source_mtime_sig(CONTACT_REL);
+    if live_sig == (0, 0) || live_sig == current.contact_mtime_sig {
+        return current;
+    }
+
+    // 写锁内双检，避免并发请求重复重载 contact.db
+    let mut guard = names.write().await;
+    let live_sig = db.source_mtime_sig(CONTACT_REL);
+    if live_sig == (0, 0) || live_sig == guard.contact_mtime_sig {
+        return Arc::clone(&*guard);
+    }
+    match super::query::load_names(db).await {
+        Ok(mut refreshed) => {
+            refreshed.msg_db_keys = guard.msg_db_keys.clone();
+            refreshed.biz_msg_db_keys = guard.biz_msg_db_keys.clone();
+            let count = refreshed.map.len();
+            let arc = Arc::new(refreshed);
+            *guard = Arc::clone(&arc);
+            eprintln!("[server] contact.db 已变更，自动刷新联系人缓存: {} 个", count);
+            arc
+        }
+        Err(e) => {
+            eprintln!("[server] 自动刷新联系人缓存失败（沿用旧缓存）: {:#}", e);
+            Arc::clone(&*guard)
+        }
+    }
+}
+
 async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Names>>) -> Response {
     use super::query;
     use crate::ipc::Request::*;
 
-    // 取 guard → O(1) clone Arc → 立即 drop 锁。后续 await 期间不持有锁，
-    // 多个并发 IPC 请求可以真正并行。Names 本身不可变（由 daemon 启动时
-    // 一次性构建），共享 Arc 即可。
-    let names_arc: Arc<Names> = {
-        let guard = names.read().await;
-        Arc::clone(&*guard)
-    };
-
-    match req {
-        Ping => Response::ok(serde_json::json!({
+    if matches!(req, Ping) {
+        let contacts = names.read().await.map.len();
+        return Response::ok(serde_json::json!({
             "pong": true,
             "pid": std::process::id(),
             "version": env!("CARGO_PKG_VERSION"),
-            "contacts": names_arc.map.len(),
-        })),
-        Shutdown => Response::ok(serde_json::json!({
+            "contacts": contacts,
+        }));
+    }
+    if matches!(req, Shutdown) {
+        return Response::ok(serde_json::json!({
             "stopping": true,
             "pid": std::process::id(),
-        })),
+        }));
+    }
+    if matches!(req, ReloadConfig) {
+        return match reload_config(db, names).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::err(e.to_string()),
+        };
+    }
+
+    let names_arc = current_names(db, names).await;
+
+    match req {
+        Ping | Shutdown | ReloadConfig => unreachable!(),
         Sessions {
             limit,
             with_meta,
@@ -265,12 +311,14 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             query,
             label,
             limit,
+            friends_only,
         } => match super::query_ext::q_contacts_filtered(
             db,
             &names_arc,
             query.as_deref(),
             label.as_deref(),
             limit,
+            friends_only,
         )
         .await
         {
@@ -521,10 +569,6 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 Err(e) => Response::err(e.to_string()),
             }
         }
-        ReloadConfig => match reload_config(db, names).await {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::err(e.to_string()),
-        },
         BizArticles {
             limit,
             account,
@@ -611,13 +655,7 @@ async fn reload_config(
 
     let names_raw = super::query::load_names(db).await.unwrap_or_else(|e| {
         eprintln!("[server] reload: 加载联系人失败: {}", e);
-        Names {
-            map: Default::default(),
-            md5_to_uname: Default::default(),
-            msg_db_keys: Vec::new(),
-            biz_msg_db_keys: Vec::new(),
-            verify_flags: Default::default(),
-        }
+        Names::default()
     });
     let mut new_names = names_raw;
     new_names.msg_db_keys = msg_db_keys.clone();

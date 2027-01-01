@@ -213,14 +213,17 @@ enum Commands {
         #[command(subcommand)]
         action: IndexAction,
     },
-    /// 查看联系人（支持按名字/签名过滤或按标签 --label 筛选）
+    /// 查看联系人（支持按微信号/名字/拼音/签名过滤、--label 标签或 --friends 仅看好友）
     Contacts {
-        /// 按名字或签名过滤
+        /// 按微信号、用户名、昵称、备注、拼音或签名过滤
         #[arg(short = 'q', long)]
         query: Option<String>,
         /// 按微信联系人标签名或 ID 过滤
         #[arg(long)]
         label: Option<String>,
+        /// 仅显示好友（排除群成员等非好友联系人及微信内置系统账号）
+        #[arg(long)]
+        friends: bool,
         /// 显示数量
         #[arg(short = 'n', long, default_value = "50")]
         limit: usize,
@@ -1373,9 +1376,10 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Contacts {
             query,
             label,
+            friends,
             limit,
             json,
-        } => contacts::cmd_contacts(query, label, limit, json),
+        } => contacts::cmd_contacts(query, label, limit, friends, json),
         Commands::Labels { json } => extended::cmd_labels(json),
         Commands::CommonGroups {
             chats,
