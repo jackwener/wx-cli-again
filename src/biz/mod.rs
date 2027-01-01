@@ -445,25 +445,30 @@ pub fn fetch_mp_article_markdown(url: &str, force_refresh: bool) -> Result<Value
 fn fetch_mp_html_checked(start_url: &str, max_redirects: usize) -> Result<String> {
     let mut current = validate_mp_article_url(start_url)?;
     for _hop in 0..=max_redirects {
-        let out = std::process::Command::new("curl")
-            .args([
-                "-sS",
-                "--compressed",
-                "--proto",
-                "=http,https",
-                "--max-time",
-                "25",
-                "-D",
-                "-",
-                "-H",
-                "Referer: https://mp.weixin.qq.com/",
-                "-A",
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.48",
-                "--",
-                &current,
-            ])
-            .output()
-            .context("调用 curl 抓取公众号文章失败")?;
+        let mut cmd = std::process::Command::new("curl");
+        cmd.args([
+            "-sS",
+            "--compressed",
+            "--proto",
+            "=http,https",
+            "--max-time",
+            "25",
+            "-D",
+            "-",
+            "-H",
+            "Referer: https://mp.weixin.qq.com/",
+            "-A",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.48",
+            "--",
+            &current,
+        ])
+        .stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.output().context("调用 curl 抓取公众号文章失败")?;
         if !out.status.success() {
             bail!(
                 "抓取公众号文章失败: {}",

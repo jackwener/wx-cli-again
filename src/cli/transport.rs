@@ -226,7 +226,7 @@ fn start_daemon() -> Result<()> {
             .stdin(std::process::Stdio::null())
             .stdout(stdout_stdio)
             .stderr(stderr_stdio)
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .creation_flags(WIN_CREATE_NO_WINDOW | WIN_CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .context("无法启动 daemon 进程")?;
     }
@@ -593,13 +593,35 @@ fn unix_process_exists(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
+const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const WIN_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+#[cfg(windows)]
 fn terminate_pid_windows(pid: u32) -> Result<()> {
-    let status = std::process::Command::new("taskkill")
+    use std::os::windows::process::CommandExt;
+    let output = std::process::Command::new("taskkill")
         .args(["/F", "/PID", &pid.to_string()])
-        .status()
+        .stdin(std::process::Stdio::null())
+        .creation_flags(WIN_CREATE_NO_WINDOW)
+        .output()
         .with_context(|| format!("执行 taskkill /PID {} 失败", pid))?;
-    if !status.success() {
-        bail!("停止 PID {} 失败: taskkill exit {:?}", pid, status.code());
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        if detail.is_empty() {
+            bail!(
+                "停止 PID {} 失败: taskkill exit {:?}",
+                pid,
+                output.status.code()
+            );
+        }
+        bail!(
+            "停止 PID {} 失败: taskkill exit {:?}: {}",
+            pid,
+            output.status.code(),
+            detail
+        );
     }
     Ok(())
 }
