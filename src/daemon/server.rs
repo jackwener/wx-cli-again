@@ -208,12 +208,14 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             since,
             until,
             after_ts,
+            after_local_id,
             before_ts,
+            before_local_id,
             msg_type,
             with_meta,
             debug_source,
         } => {
-            match query::q_history(
+            match query::q_history_with_cursors(
                 db,
                 &names_arc,
                 &chat,
@@ -222,7 +224,9 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 since,
                 until,
                 after_ts,
+                after_local_id,
                 before_ts,
+                before_local_id,
                 msg_type,
                 with_meta,
                 debug_source,
@@ -334,16 +338,8 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             until,
             limit,
         } => {
-            match super::query_ext::q_calls(
-                db,
-                &names_arc,
-                chat,
-                missed_only,
-                since,
-                until,
-                limit,
-            )
-            .await
+            match super::query_ext::q_calls(db, &names_arc, chat, missed_only, since, until, limit)
+                .await
             {
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e.to_string()),
@@ -418,11 +414,21 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
         },
         NewMessages {
             state,
+            cursors,
             limit,
             with_meta,
             debug_source,
         } => {
-            match query::q_new_messages(db, &names_arc, state, limit, with_meta, debug_source).await
+            match query::q_new_messages_with_cursors(
+                db,
+                &names_arc,
+                state,
+                cursors,
+                limit,
+                with_meta,
+                debug_source,
+            )
+            .await
             {
                 Ok(v) => Response::ok(v),
                 Err(e) => Response::err(e.to_string()),
@@ -499,11 +505,13 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             since,
             until,
             after_ts,
+            after_username,
+            after_local_id,
             msg_type,
             with_meta,
             debug_source,
         } => {
-            match query::q_timeline(
+            match query::q_timeline_with_cursor(
                 db,
                 &names_arc,
                 limit,
@@ -511,6 +519,8 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 since,
                 until,
                 after_ts,
+                after_username.as_deref(),
+                after_local_id,
                 msg_type,
                 with_meta,
                 debug_source,
@@ -582,10 +592,14 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             is_video,
             output,
             overwrite,
-        } => match query::q_sns_media_extract(db, tid, index, url, key, is_video, &output, overwrite).await {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::err(e.to_string()),
-        },
+        } => {
+            match query::q_sns_media_extract(db, tid, index, url, key, is_video, &output, overwrite)
+                .await
+            {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
     }
 }
 

@@ -3,6 +3,65 @@ use super::transport;
 use crate::ipc::Request;
 use anyhow::Result;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryCursor {
+    pub ts: i64,
+    pub local_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineCursor {
+    pub ts: i64,
+    pub username: Option<String>,
+    pub local_id: Option<i64>,
+}
+
+/// 解析单会话 `history` 游标：兼容 `<ts>:<local_id>` 复合游标、纯 Unix 秒时间戳及日期字符串。
+pub fn parse_history_cursor(s: &str) -> Result<HistoryCursor> {
+    let trimmed = s.trim();
+    if let Some((ts_part, lid_part)) = trimmed.split_once(':') {
+        if let (Ok(ts), Ok(lid)) = (ts_part.parse::<i64>(), lid_part.parse::<i64>()) {
+            return Ok(HistoryCursor {
+                ts,
+                local_id: Some(lid),
+            });
+        }
+    }
+    Ok(HistoryCursor {
+        ts: parse_time_or_unix(trimmed)?,
+        local_id: None,
+    })
+}
+
+/// 解析跨会话 `timeline` 游标：兼容 `<ts>:<username>:<local_id>` 复合游标、纯 Unix 秒时间戳及日期字符串。
+pub fn parse_timeline_cursor(s: &str) -> Result<TimelineCursor> {
+    let trimmed = s.trim();
+    if let Some((ts_part, rest)) = trimmed.split_once(':') {
+        if let Ok(ts) = ts_part.parse::<i64>() {
+            if let Some((uname, lid_part)) = rest.rsplit_once(':') {
+                if !uname.is_empty() {
+                    if let Ok(lid) = lid_part.parse::<i64>() {
+                        return Ok(TimelineCursor {
+                            ts,
+                            username: Some(uname.to_string()),
+                            local_id: Some(lid),
+                        });
+                    }
+                }
+            }
+            anyhow::bail!(
+                "无效的 timeline 复合游标 '{}'，期望格式为 '<timestamp>:<username>:<local_id>' 或时间字符串",
+                trimmed
+            );
+        }
+    }
+    Ok(TimelineCursor {
+        ts: parse_time_or_unix(trimmed)?,
+        username: None,
+        local_id: None,
+    })
+}
+
 pub fn cmd_history(
     chat: String,
     limit: usize,
@@ -16,8 +75,8 @@ pub fn cmd_history(
 ) -> Result<()> {
     let since_ts = since.as_deref().map(parse_time).transpose()?;
     let until_ts = until.as_deref().map(parse_time_end).transpose()?;
-    let after_ts = after.as_deref().map(parse_time_or_unix).transpose()?;
-    let before_ts = before.as_deref().map(parse_time_or_unix).transpose()?;
+    let after_cur = after.as_deref().map(parse_history_cursor).transpose()?;
+    let before_cur = before.as_deref().map(parse_history_cursor).transpose()?;
     let type_val = match msg_type.as_deref() {
         Some(s) => Some(parse_msg_type_required(s)?),
         None => None,
@@ -30,8 +89,10 @@ pub fn cmd_history(
         offset,
         since: since_ts,
         until: until_ts,
-        after_ts,
-        before_ts,
+        after_ts: after_cur.map(|c| c.ts),
+        after_local_id: after_cur.and_then(|c| c.local_id),
+        before_ts: before_cur.map(|c| c.ts),
+        before_local_id: before_cur.and_then(|c| c.local_id),
         msg_type: type_val,
         with_meta,
         debug_source,
@@ -103,5 +164,44 @@ mod msg_type_tests {
     fn parse_msg_type_required_errors_on_unknown() {
         assert!(parse_msg_type_required("nope").is_err());
         assert_eq!(parse_msg_type_required("image").unwrap(), 3);
+    }
+
+    #[test]
+    fn parse_cursors_support_composite_unix_and_datetime_strings() {
+        assert_eq!(
+            parse_history_cursor("1700000100:4195").unwrap(),
+            HistoryCursor {
+                ts: 1_700_000_100,
+                local_id: Some(4195),
+            }
+        );
+        assert_eq!(
+            parse_history_cursor("1700000100").unwrap(),
+            HistoryCursor {
+                ts: 1_700_000_100,
+                local_id: None,
+            }
+        );
+        let dt = parse_history_cursor("2026-12-31 12:30").unwrap();
+        assert_eq!(dt.local_id, None);
+        assert!(dt.ts > 1_700_000_000);
+
+        assert_eq!(
+            parse_timeline_cursor("1700000100:12345@chatroom:4195").unwrap(),
+            TimelineCursor {
+                ts: 1_700_000_100,
+                username: Some("12345@chatroom".into()),
+                local_id: Some(4195),
+            }
+        );
+        assert_eq!(
+            parse_timeline_cursor("1700000100").unwrap(),
+            TimelineCursor {
+                ts: 1_700_000_100,
+                username: None,
+                local_id: None,
+            }
+        );
+        assert!(parse_timeline_cursor("1700000100:4195").is_err());
     }
 }

@@ -1,6 +1,6 @@
 //! `wx timeline` — 跨会话按时间拉取消息
 
-use super::history::{parse_time, parse_time_end};
+use super::history::{parse_time, parse_time_end, parse_timeline_cursor};
 use super::output::{emit_warnings, print_response, OutputOpts};
 use super::transport;
 use crate::ipc::Request;
@@ -17,10 +17,7 @@ pub fn cmd_timeline(
 ) -> Result<()> {
     let since_ts = since.as_deref().map(parse_time).transpose()?;
     let until_ts = until.as_deref().map(parse_time_end).transpose()?;
-    let after_ts = after
-        .as_deref()
-        .map(super::history::parse_time_or_unix)
-        .transpose()?;
+    let after_cur = after.as_deref().map(parse_timeline_cursor).transpose()?;
     let type_val = match msg_type.as_deref() {
         Some(s) => Some(super::history::parse_msg_type_required(s)?),
         None => None,
@@ -32,7 +29,9 @@ pub fn cmd_timeline(
         offset,
         since: since_ts,
         until: until_ts,
-        after_ts,
+        after_ts: after_cur.as_ref().map(|c| c.ts),
+        after_username: after_cur.as_ref().and_then(|c| c.username.clone()),
+        after_local_id: after_cur.and_then(|c| c.local_id),
         msg_type: type_val,
         with_meta,
         debug_source,

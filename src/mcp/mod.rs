@@ -593,11 +593,7 @@ async fn write_http_json(
 }
 
 /// Core JSON-RPC 2.0 dispatcher (pure & testable without sockets or stdio!).
-pub fn handle_jsonrpc_request(
-    req: &Value,
-    cfg: &McpConfig,
-    state: &McpState,
-) -> Option<Value> {
+pub fn handle_jsonrpc_request(req: &Value, cfg: &McpConfig, state: &McpState) -> Option<Value> {
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let id = req.get("id").cloned();
 
@@ -815,6 +811,7 @@ fn all_tool_defs(cfg: &McpConfig) -> Vec<(&'static str, Value)> {
                     "limit": { "type": "integer", "default": 50 },
                     "since": { "type": "string" },
                     "until": { "type": "string" },
+                    "after": { "type": "string", "description": "翻页游标（支持 next_cursor '<ts>:<username>:<local_id>' 或时间字符串）" },
                     "type": { "type": "string" }
                 }
             }),
@@ -1327,7 +1324,11 @@ fn call_tool(name: &str, args: &Value, cfg: &McpConfig) -> Value {
                 "isError": false
             })
         }
-        Ok(ToolOutput::WithImage { mut meta, b64, mime }) => {
+        Ok(ToolOutput::WithImage {
+            mut meta,
+            b64,
+            mime,
+        }) => {
             crate::privacy::sanitize_untrusted_value(&mut meta);
             if cfg.strip_wxid {
                 scrub_wxid_fields(&mut meta);
@@ -1359,7 +1360,11 @@ fn call_tool(name: &str, args: &Value, cfg: &McpConfig) -> Value {
 
 enum ToolOutput {
     Json(Value),
-    WithImage { meta: Value, b64: String, mime: String },
+    WithImage {
+        meta: Value,
+        b64: String,
+        mime: String,
+    },
 }
 
 fn dispatch_tool(
@@ -1367,19 +1372,24 @@ fn dispatch_tool(
     args: &Value,
     _cfg: &McpConfig,
 ) -> std::result::Result<ToolOutput, (&'static str, String)> {
-    let parse_opt_time = |key: &str, is_end: bool| -> std::result::Result<Option<i64>, (&'static str, String)> {
-        match args.get(key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-            Some(s) => {
-                let r = if is_end {
-                    time_parse::parse_time_end(s)
-                } else {
-                    time_parse::parse_time(s)
-                };
-                r.map(Some).map_err(|e| ("INVALID_PARAMS", e.to_string()))
+    let parse_opt_time =
+        |key: &str, is_end: bool| -> std::result::Result<Option<i64>, (&'static str, String)> {
+            match args
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(s) => {
+                    let r = if is_end {
+                        time_parse::parse_time_end(s)
+                    } else {
+                        time_parse::parse_time(s)
+                    };
+                    r.map(Some).map_err(|e| ("INVALID_PARAMS", e.to_string()))
+                }
+                None => Ok(None),
             }
-            None => Ok(None),
-        }
-    };
+        };
     let get_u = |key: &str, default: usize| -> usize {
         args.get(key)
             .and_then(|v| v.as_u64())
@@ -1400,10 +1410,11 @@ fn dispatch_tool(
         })
     };
 
-    let map_daemon = |r: Result<crate::ipc::Response>| -> std::result::Result<Value, (&'static str, String)> {
-        r.map(|resp| resp.data)
-            .map_err(|e| ("DAEMON_ERROR", e.to_string()))
-    };
+    let map_daemon =
+        |r: Result<crate::ipc::Response>| -> std::result::Result<Value, (&'static str, String)> {
+            r.map(|resp| resp.data)
+                .map_err(|e| ("DAEMON_ERROR", e.to_string()))
+        };
 
     match name {
         "sessions" => {
@@ -1428,9 +1439,15 @@ fn dispatch_tool(
             let offset = get_u("offset", 0);
             let since = parse_opt_time("since", false)?;
             let until = parse_opt_time("until", true)?;
-            let after_ts = match get_str("after") {
+            let after_raw = args.get("after").and_then(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    .filter(|s| !s.is_empty())
+            });
+            let after_cur = match after_raw {
                 Some(a) => Some(
-                    time_parse::parse_time_or_unix(&a)
+                    crate::cli::history::parse_history_cursor(&a)
                         .map_err(|e| ("INVALID_PARAMS", e.to_string()))?,
                 ),
                 None => None,
@@ -1448,18 +1465,16 @@ fn dispatch_tool(
                 offset,
                 since,
                 until,
-                after_ts,
+                after_ts: after_cur.map(|c| c.ts),
+                after_local_id: after_cur.and_then(|c| c.local_id),
                 before_ts: None,
+                before_local_id: None,
                 msg_type,
                 with_meta: false,
                 debug_source: false,
             }))?;
-            if let Some(oldest) = data["messages"]
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|m| m["timestamp"].as_i64())
-            {
-                data["next_after_cursor"] = json!(oldest);
+            if data["next_cursor"].is_string() {
+                data["next_after_cursor"] = data["next_cursor"].clone();
             }
             Ok(ToolOutput::Json(data))
         }
@@ -1482,6 +1497,19 @@ fn dispatch_tool(
             let limit = get_u("limit", 50);
             let since = parse_opt_time("since", false)?;
             let until = parse_opt_time("until", true)?;
+            let after_raw = args.get("after").and_then(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    .filter(|s| !s.is_empty())
+            });
+            let after_cur = match after_raw {
+                Some(a) => Some(
+                    crate::cli::history::parse_timeline_cursor(&a)
+                        .map_err(|e| ("INVALID_PARAMS", e.to_string()))?,
+                ),
+                None => None,
+            };
             let msg_type = match get_str("type") {
                 Some(t) => Some(
                     crate::cli::history::parse_msg_type_required(&t)
@@ -1494,7 +1522,9 @@ fn dispatch_tool(
                 offset: 0,
                 since,
                 until,
-                after_ts: None,
+                after_ts: after_cur.as_ref().map(|c| c.ts),
+                after_username: after_cur.as_ref().and_then(|c| c.username.clone()),
+                after_local_id: after_cur.and_then(|c| c.local_id),
                 msg_type,
                 with_meta: false,
                 debug_source: false,
@@ -1502,7 +1532,8 @@ fn dispatch_tool(
             Ok(ToolOutput::Json(data))
         }
         "search" => {
-            let keyword = get_str("keyword").ok_or(("INVALID_PARAMS", "缺少 keyword 参数".into()))?;
+            let keyword =
+                get_str("keyword").ok_or(("INVALID_PARAMS", "缺少 keyword 参数".into()))?;
             let chats = get_str_vec("chats");
             let limit = get_u("limit", 20);
             let since = parse_opt_time("since", false)?;
@@ -1524,11 +1555,13 @@ fn dispatch_tool(
                 with_meta: false,
                 debug_source: false,
             }))?;
-            data["_coverage_note"] = json!("纯图片/未转写语音不含检索文本；0 命中不代表历史中未发生。");
+            data["_coverage_note"] =
+                json!("纯图片/未转写语音不含检索文本；0 命中不代表历史中未发生。");
             Ok(ToolOutput::Json(data))
         }
         "fast_search" => {
-            let keyword = get_str("keyword").ok_or(("INVALID_PARAMS", "缺少 keyword 参数".into()))?;
+            let keyword =
+                get_str("keyword").ok_or(("INVALID_PARAMS", "缺少 keyword 参数".into()))?;
             let chats = get_str_vec("chats");
             let limit = get_u("limit", 30);
             let since = parse_opt_time("since", false)?;
@@ -1561,7 +1594,9 @@ fn dispatch_tool(
             }))?;
             Ok(ToolOutput::Json(data))
         }
-        "labels" => Ok(ToolOutput::Json(map_daemon(transport::send(Request::Labels))?)),
+        "labels" => Ok(ToolOutput::Json(map_daemon(transport::send(
+            Request::Labels,
+        ))?)),
         "members" => {
             let chat = get_str("chat").ok_or(("INVALID_PARAMS", "缺少 chat 参数".into()))?;
             Ok(ToolOutput::Json(map_daemon(transport::send(
@@ -1585,7 +1620,9 @@ fn dispatch_tool(
         "revoked" => {
             let chat = get_str("chat");
             let since = match get_str("since") {
-                Some(s) => Some(time_parse::parse_time(&s).map_err(|e| ("INVALID_PARAMS", e.to_string()))?),
+                Some(s) => Some(
+                    time_parse::parse_time(&s).map_err(|e| ("INVALID_PARAMS", e.to_string()))?,
+                ),
                 None => time_parse::parse_time("7d").ok(),
             };
             let limit = get_u("limit", 30);
@@ -1678,7 +1715,8 @@ fn dispatch_tool(
             ))?))
         }
         "report" => {
-            let since = parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("30d").ok());
+            let since =
+                parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("30d").ok());
             let until = parse_opt_time("until", true)?;
             let chats = get_str("chat").map(|c| vec![c]);
             let max_chats = get_u("max_chats", 40);
@@ -1694,7 +1732,8 @@ fn dispatch_tool(
             Ok(ToolOutput::Json(intel::analyze_report(&ds)))
         }
         "digest_group" => {
-            let since = parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("24h").ok());
+            let since =
+                parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("24h").ok());
             let until = parse_opt_time("until", true)?;
             let chats = get_str_vec("chats");
             let focus_keywords = get_str_vec("focus_keywords").unwrap_or_default();
@@ -1715,7 +1754,8 @@ fn dispatch_tool(
             Ok(ToolOutput::Json(intel::analyze_groups(&ds, &opts)))
         }
         "digest_contacts" => {
-            let since = parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("30d").ok());
+            let since =
+                parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("30d").ok());
             let max_chats = get_u("max_chats", 50);
             let raw = map_daemon(transport::send(Request::BatchHistory {
                 chats: None,
@@ -1732,7 +1772,8 @@ fn dispatch_tool(
             )))
         }
         "links" => {
-            let since = parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("7d").ok());
+            let since =
+                parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("7d").ok());
             let chats = get_str_vec("chats");
             let max_chats = get_u("max_chats", 40);
             let raw = map_daemon(transport::send(Request::BatchHistory {
@@ -1748,7 +1789,8 @@ fn dispatch_tool(
         }
         "relations" => {
             let mode = get_str("mode").unwrap_or_else(|| "awaiting".into());
-            let since = parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("30d").ok());
+            let since =
+                parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("30d").ok());
             let max_chats = get_u("max_chats", 60);
             let chat_types = if mode == "leads" {
                 Some(vec!["private".into(), "group".into()])
@@ -1775,7 +1817,8 @@ fn dispatch_tool(
         }
         "extras" => {
             let kind = get_str("kind").unwrap_or_else(|| "all".into());
-            let since = parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("30d").ok());
+            let since =
+                parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("30d").ok());
             let max_chats = get_u("max_chats", 40);
             let raw = map_daemon(transport::send(Request::BatchHistory {
                 chats: None,
@@ -1790,7 +1833,8 @@ fn dispatch_tool(
         }
         "style" => {
             let chat = get_str("chat");
-            let since = parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("30d").ok());
+            let since =
+                parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("30d").ok());
             let raw = map_daemon(transport::send(Request::BatchHistory {
                 chats: None,
                 chat_types: Some(vec!["private".into()]),
@@ -1850,7 +1894,8 @@ fn dispatch_tool(
         "biz_articles" => {
             let limit = get_u("limit", 50);
             let account = get_str("account");
-            let since = parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("7d").ok());
+            let since =
+                parse_opt_time("since", false)?.or_else(|| time_parse::parse_time("7d").ok());
             let until = parse_opt_time("until", true)?;
             let unread = args
                 .get("unread")
@@ -1896,8 +1941,8 @@ fn dispatch_tool(
             ))?))
         }
         "extract_attachment" => {
-            let attachment_id =
-                get_str("attachment_id").ok_or(("INVALID_PARAMS", "缺少 attachment_id 参数".into()))?;
+            let attachment_id = get_str("attachment_id")
+                .ok_or(("INVALID_PARAMS", "缺少 attachment_id 参数".into()))?;
             let inline = args
                 .get("inline_image")
                 .and_then(|v| v.as_bool())
@@ -1984,15 +2029,15 @@ fn dispatch_tool(
         "kb_topics" => {
             let dir = kb::topics_dir();
             if let Some(tid) = get_str("topic_id") {
-                let sp =
-                    kb::topic_load_in(&dir, &tid).map_err(|e| ("NOT_FOUND", e.to_string()))?;
+                let sp = kb::topic_load_in(&dir, &tid).map_err(|e| ("NOT_FOUND", e.to_string()))?;
                 Ok(ToolOutput::Json(
                     serde_json::to_value(sp).unwrap_or_else(|_| json!({})),
                 ))
             } else {
-                let list =
-                    kb::topic_list_in(&dir).map_err(|e| ("KB_ERROR", e.to_string()))?;
-                Ok(ToolOutput::Json(json!({ "count": list.len(), "topics": list })))
+                let list = kb::topic_list_in(&dir).map_err(|e| ("KB_ERROR", e.to_string()))?;
+                Ok(ToolOutput::Json(
+                    json!({ "count": list.len(), "topics": list }),
+                ))
             }
         }
         unknown => Err(("UNKNOWN_TOOL", format!("未知工具: {}", unknown))),
@@ -2003,7 +2048,13 @@ fn dispatch_tool(
 pub fn scrub_wxid_fields(val: &mut Value) {
     match val {
         Value::Object(map) => {
-            for key in ["username", "sender_username", "owner_wxid", "account_username", "editor_username"] {
+            for key in [
+                "username",
+                "sender_username",
+                "owner_wxid",
+                "account_username",
+                "editor_username",
+            ] {
                 map.remove(key);
             }
             for v in map.values_mut() {
@@ -2029,9 +2080,24 @@ pub fn enforce_byte_budget(mut val: Value, max_bytes: usize) -> Value {
 
     // Try shrinking large arrays inside top-level object while keeping keys/cursors intact
     let array_keys = [
-        "messages", "results", "hits", "sessions", "articles", "groups", "queue", "links",
-        "contacts", "attachments", "files", "items", "transfers", "stickers",
-        "calls", "solitaires", "friend_requests", "records",
+        "messages",
+        "results",
+        "hits",
+        "sessions",
+        "articles",
+        "groups",
+        "queue",
+        "links",
+        "contacts",
+        "attachments",
+        "files",
+        "items",
+        "transfers",
+        "stickers",
+        "calls",
+        "solitaires",
+        "friend_requests",
+        "records",
     ];
     for key in array_keys {
         let mut trunc_info: Option<(usize, usize)> = None;
@@ -2072,7 +2138,11 @@ pub fn enforce_byte_budget(mut val: Value, max_bytes: usize) -> Value {
 
     // Final hard fallback for giant single-string fields (e.g. long markdown body)
     if let Some(obj) = val.as_object_mut() {
-        if let Some(md) = obj.get("markdown").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+        if let Some(md) = obj
+            .get("markdown")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+        {
             let cap = max_bytes.saturating_sub(4096) / 2;
             let trimmed: String = md.chars().take(cap).collect();
             obj.insert("markdown".into(), json!(trimmed));
@@ -2119,19 +2189,23 @@ fn list_resources() -> Vec<Value> {
 
 fn read_resource(uri: &str, cfg: &McpConfig) -> Result<Vec<Value>> {
     let mut data = match uri {
-        "wx://sessions" => transport::send(Request::Sessions {
-            limit: 30,
-            with_meta: false,
-            debug_source: false,
-        })?
-        .data,
-        "wx://unread" => transport::send(Request::Unread {
-            limit: 30,
-            filter: Some(vec!["private".into(), "group".into()]),
-            with_meta: false,
-            debug_source: false,
-        })?
-        .data,
+        "wx://sessions" => {
+            transport::send(Request::Sessions {
+                limit: 30,
+                with_meta: false,
+                debug_source: false,
+            })?
+            .data
+        }
+        "wx://unread" => {
+            transport::send(Request::Unread {
+                limit: 30,
+                filter: Some(vec!["private".into(), "group".into()]),
+                with_meta: false,
+                debug_source: false,
+            })?
+            .data
+        }
         "wx://labels" => transport::send(Request::Labels)?.data,
         "wx://storage" => storage::summary(15, false)?,
         "wx://kb/topics" => {
@@ -2320,8 +2394,14 @@ mod tests {
         assert!(validate_http_bind("0.0.0.0:8790").is_err());
         assert!(validate_http_token("too-short").is_err());
         assert!(validate_http_token("0123456789abcdef01234567").is_ok());
-        assert!(constant_time_token_eq("secret-token-12345678901234", "secret-token-12345678901234"));
-        assert!(!constant_time_token_eq("secret-token-12345678901234", "secret-token-12345678901235"));
+        assert!(constant_time_token_eq(
+            "secret-token-12345678901234",
+            "secret-token-12345678901234"
+        ));
+        assert!(!constant_time_token_eq(
+            "secret-token-12345678901234",
+            "secret-token-12345678901235"
+        ));
         assert!(is_allowed_loopback_host("127.0.0.1:8790", 8790));
         assert!(!is_allowed_loopback_host("evil.com:8790", 8790));
     }
@@ -2372,7 +2452,12 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        for expected in ["wx_record", "wx_calls", "wx_solitaires", "wx_friend_requests"] {
+        for expected in [
+            "wx_record",
+            "wx_calls",
+            "wx_solitaires",
+            "wx_friend_requests",
+        ] {
             assert!(all_names.contains(&expected), "missing {expected}");
         }
 
