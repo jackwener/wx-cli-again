@@ -323,7 +323,7 @@ fn load_contact_names_direct(db_dir: &Path, all_keys: &HashMap<String, String>) 
         return map;
     };
     let path = db_dir.join("contact").join("contact.db");
-    let Ok(conn) = sqlcipher::open_encrypted_readonly(&path, key) else {
+    let Ok(conn) = sqlcipher::open_encrypted_readonly_with_wal_fallback(&path, key) else {
         return map;
     };
     if let Ok(mut stmt) = conn.prepare("SELECT username, nick_name, remark FROM contact") {
@@ -475,7 +475,7 @@ pub fn build(rebuild: bool, max_per_table: Option<usize>) -> Result<Value> {
             continue;
         }
 
-        let src_conn = match sqlcipher::open_encrypted_readonly(&src, key_hex) {
+        let src_conn = match sqlcipher::open_encrypted_readonly_with_wal_fallback(&src, key_hex) {
             Ok(c) => c,
             Err(e) => {
                 errors.push(format!("{}: {}", shard, e));

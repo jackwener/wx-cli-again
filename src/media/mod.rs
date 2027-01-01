@@ -347,7 +347,7 @@ pub fn list_voices(chat: Option<&str>, limit: usize) -> Result<Value> {
         if !path.exists() {
             continue;
         }
-        let Ok(conn) = sqlcipher::open_encrypted_readonly(&path, key) else {
+        let Ok(conn) = sqlcipher::open_encrypted_readonly_with_wal_fallback(&path, key) else {
             continue;
         };
         let mut id2u: HashMap<i64, String> = HashMap::new();
@@ -414,7 +414,7 @@ pub fn list_stickers(category: Option<&str>, limit: usize) -> Result<Value> {
         .get("emoticon/emoticon.db")
         .context("all_keys.json 缺少 emoticon/emoticon.db 密钥，请先运行 sudo wx key extract")?;
     let db_path = cfg.db_dir.join("emoticon").join("emoticon.db");
-    let conn = sqlcipher::open_encrypted_readonly(&db_path, key)?;
+    let conn = sqlcipher::open_encrypted_readonly_with_wal_fallback(&db_path, key)?;
 
     let wxchat_base = cfg.db_dir.parent().unwrap_or(&cfg.db_dir);
     let cache_index = index_local_emoticon_files(wxchat_base);
