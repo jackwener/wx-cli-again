@@ -1408,8 +1408,13 @@ fn dispatch_tool(
     match name {
         "sessions" => {
             let limit = get_u("limit", 20).clamp(1, 200);
+            let drafts_only = args
+                .get("drafts_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let mut data = map_daemon(transport::send(Request::Sessions {
                 limit,
+                drafts_only,
                 with_meta: false,
                 debug_source: false,
             }))?;
@@ -2121,6 +2126,7 @@ fn read_resource(uri: &str, cfg: &McpConfig) -> Result<Vec<Value>> {
     let mut data = match uri {
         "wx://sessions" => transport::send(Request::Sessions {
             limit: 30,
+            drafts_only: false,
             with_meta: false,
             debug_source: false,
         })?

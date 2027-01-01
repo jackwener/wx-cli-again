@@ -195,9 +195,19 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
         })),
         Sessions {
             limit,
+            drafts_only,
             with_meta,
             debug_source,
-        } => match query::q_sessions(db, &names_arc, limit, with_meta, debug_source).await {
+        } => match query::q_sessions_with_options(
+            db,
+            &names_arc,
+            limit,
+            drafts_only,
+            with_meta,
+            debug_source,
+        )
+        .await
+        {
             Ok(v) => Response::ok(v),
             Err(e) => Response::err(e.to_string()),
         },
@@ -611,13 +621,7 @@ async fn reload_config(
 
     let names_raw = super::query::load_names(db).await.unwrap_or_else(|e| {
         eprintln!("[server] reload: 加载联系人失败: {}", e);
-        Names {
-            map: Default::default(),
-            md5_to_uname: Default::default(),
-            msg_db_keys: Vec::new(),
-            biz_msg_db_keys: Vec::new(),
-            verify_flags: Default::default(),
-        }
+        Names::default()
     });
     let mut new_names = names_raw;
     new_names.msg_db_keys = msg_db_keys.clone();

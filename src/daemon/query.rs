@@ -47,7 +47,7 @@ pub fn chat_type_of(username: &str, names: &Names) -> &'static str {
 }
 
 /// 联系人名称缓存
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Names {
     /// username -> display_name
     pub map: HashMap<String, String>,
@@ -59,6 +59,8 @@ pub struct Names {
     pub biz_msg_db_keys: Vec<String>,
     /// username -> contact.verify_flag（0=真人，非 0 通常为公众号/服务号/认证账号）
     pub verify_flags: HashMap<String, i64>,
+    /// 表情包 md5 (lowercase) -> 中文含义文案（来自 emoticon/emoticon.db）
+    pub emoticon_captions: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -327,20 +329,81 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         .map(|u| (format!("{:x}", md5::compute(u.as_bytes())), u.clone()))
         .collect();
 
+    // 顺带从 emoticon/emoticon.db 加载表情文案映射（最佳努力，缺库或无 key 不影响启动）
+    let emoticon_captions = load_emoticon_captions(db).await;
+
     Ok(Names {
         map,
         md5_to_uname,
         msg_db_keys: Vec::new(),
         biz_msg_db_keys: Vec::new(),
         verify_flags,
+        emoticon_captions,
     })
 }
 
-/// 查询最近会话列表
+async fn load_emoticon_captions(db: &DbCache) -> HashMap<String, String> {
+    let Ok(Some(path)) = db.get("emoticon/emoticon.db").await else {
+        return HashMap::new();
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut out = HashMap::new();
+        let Ok(conn) = Connection::open(&path) else {
+            return out;
+        };
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT md5_, caption_ FROM kStoreEmoticonCaptionsTable WHERE caption_ != ''",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    let cap = row.1.trim();
+                    if !cap.is_empty() {
+                        out.entry(row.0.to_ascii_lowercase())
+                            .or_insert_with(|| cap.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT md5, caption FROM kNonStoreEmoticonTable WHERE caption != ''",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    let cap = row.1.trim();
+                    if !cap.is_empty() {
+                        out.entry(row.0.to_ascii_lowercase())
+                            .or_insert_with(|| cap.to_string());
+                    }
+                }
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// 查询最近会话列表（兼容旧 5 参数签名）
 pub async fn q_sessions(
     db: &DbCache,
     names: &Names,
     limit: usize,
+    with_meta: bool,
+    debug_source: bool,
+) -> Result<Value> {
+    q_sessions_with_options(db, names, limit, false, with_meta, debug_source).await
+}
+
+/// 查询最近会话列表（含未读数、草稿、隐藏状态，支持 `drafts_only` 过滤）
+pub async fn q_sessions_with_options(
+    db: &DbCache,
+    names: &Names,
+    limit: usize,
+    drafts_only: bool,
     with_meta: bool,
     debug_source: bool,
 ) -> Result<Value> {
@@ -351,15 +414,51 @@ pub async fn q_sessions(
 
     let path2 = path.clone();
     let limit_val = limit;
-    let rows: Vec<(String, i64, Vec<u8>, i64, i64, String, String)> =
+    let rows: Vec<(String, i64, Vec<u8>, i64, i64, String, String, String, i64)> =
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&path2)?;
+            let sql = if drafts_only {
+                "SELECT username, unread_count, summary, last_timestamp,
+                        last_msg_type, last_msg_sender, last_sender_display_name,
+                        draft, is_hidden
+                 FROM SessionTable
+                 WHERE draft IS NOT NULL AND draft != ''
+                 ORDER BY last_timestamp DESC LIMIT ?"
+            } else {
+                "SELECT username, unread_count, summary, last_timestamp,
+                        last_msg_type, last_msg_sender, last_sender_display_name,
+                        draft, is_hidden
+                 FROM SessionTable
+                 WHERE last_timestamp > 0
+                 ORDER BY last_timestamp DESC LIMIT ?"
+            };
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                let rows = stmt
+                    .query_map([limit_val as i64], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1).unwrap_or(0),
+                            get_content_bytes(row, 2),
+                            row.get::<_, i64>(3).unwrap_or(0),
+                            row.get::<_, i64>(4).unwrap_or(0),
+                            row.get::<_, String>(5).unwrap_or_default(),
+                            row.get::<_, String>(6).unwrap_or_default(),
+                            row.get::<_, String>(7).unwrap_or_default(),
+                            row.get::<_, i64>(8).unwrap_or(0),
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                return Ok::<_, anyhow::Error>(rows);
+            }
+            if drafts_only {
+                return Ok(Vec::new());
+            }
             let mut stmt = conn.prepare(
                 "SELECT username, unread_count, summary, last_timestamp,
-                    last_msg_type, last_msg_sender, last_sender_display_name
-             FROM SessionTable
-             WHERE last_timestamp > 0
-             ORDER BY last_timestamp DESC LIMIT ?",
+                        last_msg_type, last_msg_sender, last_sender_display_name
+                 FROM SessionTable
+                 WHERE last_timestamp > 0
+                 ORDER BY last_timestamp DESC LIMIT ?",
             )?;
             let rows = stmt
                 .query_map([limit_val as i64], |row| {
@@ -371,6 +470,8 @@ pub async fn q_sessions(
                         row.get::<_, i64>(4).unwrap_or(0),
                         row.get::<_, String>(5).unwrap_or_default(),
                         row.get::<_, String>(6).unwrap_or_default(),
+                        String::new(),
+                        0_i64,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -380,7 +481,9 @@ pub async fn q_sessions(
 
     let mut results = Vec::new();
     let mut group_nickname_cache: HashMap<String, HashMap<String, String>> = HashMap::new();
-    for (username, unread, summary_bytes, ts, msg_type, sender, sender_name) in rows {
+    for (username, unread, summary_bytes, ts, msg_type, sender, sender_name, draft, is_hidden) in
+        rows
+    {
         let display = names.display(&username);
         let chat_type = chat_type_of(&username, names);
         let is_group = chat_type == "group";
@@ -403,7 +506,7 @@ pub async fn q_sessions(
             String::new()
         };
 
-        results.push(json!({
+        let mut item = json!({
             "chat": display,
             "username": username,
             "is_group": is_group,
@@ -414,7 +517,14 @@ pub async fn q_sessions(
             "summary": summary,
             "timestamp": ts,
             "time": fmt_time(ts, "%m-%d %H:%M"),
-        }));
+        });
+        if !draft.is_empty() {
+            item["draft"] = json!(draft);
+        }
+        if is_hidden != 0 {
+            item["is_hidden"] = json!(true);
+        }
+        results.push(item);
     }
     let latest_ts = results
         .first()
@@ -538,6 +648,7 @@ pub async fn q_history(
         let owner2 = owner_wxid.clone();
         let is_group2 = is_group;
         let names_map = names.map.clone();
+        let emoticon_captions = names.emoticon_captions.clone();
         let group_nicknames2 = group_nicknames.clone();
         let since2 = eff_since;
         let until2 = eff_until;
@@ -552,7 +663,7 @@ pub async fn q_history(
         let (conn, _mode) = opened;
 
         let msgs: Vec<Value> = tokio::task::spawn_blocking(move || {
-            query_messages_conn_with_owner(
+            query_messages_conn_full(
                 &conn,
                 &tname,
                 &uname,
@@ -560,6 +671,7 @@ pub async fn q_history(
                 is_group2,
                 &names_map,
                 &group_nicknames2,
+                Some(&emoticon_captions),
                 since2,
                 until2,
                 after2,
@@ -1214,6 +1326,7 @@ pub async fn q_search(
         let until2 = until;
         let limit2 = limit * 3;
         let names_map2 = names.map.clone();
+        let emoticon_captions2 = names.emoticon_captions.clone();
         let owner_wxid = super::query_ext::infer_owner_wxid(db, names);
         let group_nicknames_by_chat2 = Arc::clone(&group_nicknames_by_chat);
         let db_path_for_log = db_path.clone();
@@ -1226,7 +1339,7 @@ pub async fn q_search(
                 let group_nicknames = group_nicknames_by_chat2
                     .get(uname)
                     .unwrap_or(&empty_group_nicknames);
-                match search_in_table_with_owner(
+                match search_in_table_full(
                     &conn,
                     tname,
                     &uname,
@@ -1234,6 +1347,7 @@ pub async fn q_search(
                     is_group,
                     &names_map2,
                     group_nicknames,
+                    Some(&emoticon_captions2),
                     &kw2,
                     since2,
                     until2,
@@ -1742,6 +1856,45 @@ fn query_messages_conn_with_owner(
     limit: usize,
     offset: usize,
 ) -> Result<Vec<Value>> {
+    query_messages_conn_full(
+        conn,
+        table,
+        chat_username,
+        owner_wxid,
+        is_group,
+        names_map,
+        group_nicknames,
+        None,
+        since,
+        until,
+        after_ts,
+        before_ts,
+        msg_type,
+        limit,
+        offset,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_messages_conn_full(
+    conn: &Connection,
+    table: &str,
+    chat_username: &str,
+    owner_wxid: &str,
+    is_group: bool,
+    names_map: &HashMap<String, String>,
+    group_nicknames: &HashMap<String, String>,
+    emoticon_captions: Option<&HashMap<String, String>>,
+    since: Option<i64>,
+    until: Option<i64>,
+    // create_time < after_ts（向更旧翻页）
+    after_ts: Option<i64>,
+    // create_time > before_ts（向更新翻页）
+    before_ts: Option<i64>,
+    msg_type: Option<i64>,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<Value>> {
     let id2u = load_id2u(conn);
 
     let mut clauses: Vec<String> = Vec::new();
@@ -1830,12 +1983,13 @@ fn query_messages_conn_with_owner(
             names_map,
             group_nicknames,
         );
-        let (text, truncated) = truncate_raw_xml_if_needed(fmt_content_with_voice(
+        let (text, truncated) = truncate_raw_xml_if_needed(fmt_content_with_voice_and_captions(
             local_id,
             local_type,
             &content,
             is_group,
             voice_transcript.as_deref(),
+            emoticon_captions,
         ));
         let url = appmsg_url_for_message(local_type, &content);
 
@@ -1912,6 +2066,39 @@ fn search_in_table_with_owner(
     is_group: bool,
     names_map: &HashMap<String, String>,
     group_nicknames: &HashMap<String, String>,
+    keyword: &str,
+    since: Option<i64>,
+    until: Option<i64>,
+    msg_type: Option<i64>,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    search_in_table_full(
+        conn,
+        table,
+        chat_username,
+        owner_wxid,
+        is_group,
+        names_map,
+        group_nicknames,
+        None,
+        keyword,
+        since,
+        until,
+        msg_type,
+        limit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_in_table_full(
+    conn: &Connection,
+    table: &str,
+    chat_username: &str,
+    owner_wxid: &str,
+    is_group: bool,
+    names_map: &HashMap<String, String>,
+    group_nicknames: &HashMap<String, String>,
+    emoticon_captions: Option<&HashMap<String, String>>,
     keyword: &str,
     since: Option<i64>,
     until: Option<i64>,
@@ -2029,12 +2216,13 @@ fn search_in_table_with_owner(
             names_map,
             group_nicknames,
         );
-        let raw_text = fmt_content_with_voice(
+        let raw_text = fmt_content_with_voice_and_captions(
             local_id,
             local_type,
             &content,
             is_group,
             voice_transcript.as_deref(),
+            emoticon_captions,
         );
         if (search_decoded_content || type_code(local_type) == 34)
             && !matches_search_text(&content, &raw_text, keyword, &keyword_lower)
@@ -2946,9 +3134,10 @@ fn parse_link_metadata(content: &str) -> Option<Value> {
 }
 
 pub(crate) fn fmt_content(local_id: i64, local_type: i64, content: &str, is_group: bool) -> String {
-    fmt_content_with_voice(local_id, local_type, content, is_group, None)
+    fmt_content_with_voice_and_captions(local_id, local_type, content, is_group, None, None)
 }
 
+#[allow(dead_code)]
 pub(crate) fn fmt_content_with_voice(
     local_id: i64,
     local_type: i64,
@@ -2956,12 +3145,39 @@ pub(crate) fn fmt_content_with_voice(
     is_group: bool,
     voice_transcript: Option<&str>,
 ) -> String {
+    fmt_content_with_voice_and_captions(
+        local_id,
+        local_type,
+        content,
+        is_group,
+        voice_transcript,
+        None,
+    )
+}
+
+pub(crate) fn fmt_content_with_voice_and_captions(
+    local_id: i64,
+    local_type: i64,
+    content: &str,
+    is_group: bool,
+    voice_transcript: Option<&str>,
+    emoticon_captions: Option<&HashMap<String, String>>,
+) -> String {
     let base = (local_type as u64 & 0xFFFFFFFF) as i64;
     match base {
         3 => return format!("[图片] local_id={}", local_id),
         34 => return super::packed::format_voice_content(content, voice_transcript),
         43 => return "[视频]".into(),
-        47 => return "[表情]".into(),
+        47 => {
+            if let Some(captions) = emoticon_captions {
+                if let Some(md5) = extract_xml_attr(content, "emoji", "md5") {
+                    if let Some(cap) = captions.get(&md5.to_ascii_lowercase()) {
+                        return format!("[表情: {}]", cap);
+                    }
+                }
+            }
+            return "[表情]".into();
+        }
         48 => return format_location_content(content).unwrap_or_else(|| "[位置]".into()),
         50 => return super::packed::format_call_content(content),
         10000 => return parse_sysmsg(content).unwrap_or_else(|| "[系统消息]".into()),
@@ -3627,13 +3843,7 @@ mod history_empty_tests {
     }
 
     fn empty_names() -> Names {
-        Names {
-            map: HashMap::new(),
-            md5_to_uname: HashMap::new(),
-            msg_db_keys: Vec::new(),
-            biz_msg_db_keys: Vec::new(),
-            verify_flags: HashMap::new(),
-        }
+        Names::default()
     }
 
     #[tokio::test]
@@ -4683,6 +4893,7 @@ pub async fn q_new_messages(
             let owner2 = super::query_ext::infer_owner_wxid(db, names);
             let display2 = display.clone();
             let names_map = names.map.clone();
+            let emoticon_captions = names.emoticon_captions.clone();
             let group_nicknames2 = group_nicknames.clone();
             let tname_for_log = tname.clone();
             let rel_key_for_hit = shard.rel_key.clone();
@@ -4751,13 +4962,16 @@ pub async fn q_new_messages(
                         &names_map,
                         &group_nicknames2,
                     );
-                    let (text, truncated) = truncate_raw_xml_if_needed(fmt_content_with_voice(
-                        local_id,
-                        local_type,
-                        &content,
-                        is_group,
-                        voice_transcript.as_deref(),
-                    ));
+                    let (text, truncated) = truncate_raw_xml_if_needed(
+                        fmt_content_with_voice_and_captions(
+                            local_id,
+                            local_type,
+                            &content,
+                            is_group,
+                            voice_transcript.as_deref(),
+                            Some(&emoticon_captions),
+                        ),
+                    );
                     let url = appmsg_url_for_message(local_type, &content);
                     let mut msg = json!({
                         "chat": display2,
@@ -5201,7 +5415,7 @@ pub async fn q_sns_notifications(
     let path = db.get("sns/sns.db").await?.context("无法解密 sns.db")?;
 
     let path2 = path.clone();
-    type Row = (i64, i64, i64, i64, String, String, String);
+    type Row = (i64, i64, i64, i64, String, String, String, String, String);
     let rows: Vec<Row> = tokio::task::spawn_blocking(move || {
         let conn = Connection::open(&path2)?;
         let mut clauses: Vec<&str> = Vec::new();
@@ -5222,14 +5436,38 @@ pub async fn q_sns_notifications(
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
-        let sql = format!(
-            "SELECT local_id, create_time, type, feed_id, from_username, from_nickname, content
+        let sql_full = format!(
+            "SELECT local_id, create_time, type, feed_id, from_username, from_nickname, content,
+                    to_username, to_nickname
              FROM SnsMessage_tmp3 {} ORDER BY create_time DESC LIMIT ?",
             where_clause
         );
         params.push(Box::new(limit as i64));
         let params_ref: Vec<&dyn rusqlite::types::ToSql> =
             params.iter().map(|p| p.as_ref()).collect();
+        if let Ok(mut stmt) = conn.prepare(&sql_full) {
+            let rows = stmt
+                .query_map(params_ref.as_slice(), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2).unwrap_or(0),
+                        row.get::<_, i64>(3).unwrap_or(0),
+                        row.get::<_, String>(4).unwrap_or_default(),
+                        row.get::<_, String>(5).unwrap_or_default(),
+                        row.get::<_, String>(6).unwrap_or_default(),
+                        row.get::<_, String>(7).unwrap_or_default(),
+                        row.get::<_, String>(8).unwrap_or_default(),
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            return Ok::<_, anyhow::Error>(rows);
+        }
+        let sql = format!(
+            "SELECT local_id, create_time, type, feed_id, from_username, from_nickname, content
+             FROM SnsMessage_tmp3 {} ORDER BY create_time DESC LIMIT ?",
+            where_clause
+        );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params_ref.as_slice(), |row| {
@@ -5241,6 +5479,8 @@ pub async fn q_sns_notifications(
                     row.get::<_, String>(4).unwrap_or_default(),
                     row.get::<_, String>(5).unwrap_or_default(),
                     row.get::<_, String>(6).unwrap_or_default(),
+                    String::new(),
+                    String::new(),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5297,7 +5537,7 @@ pub async fn q_sns_notifications(
     .await??;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (_local_id, ct, _typ, fid, from_u, from_nick, content) in rows {
+    for (_local_id, ct, _typ, fid, from_u, from_nick, content, to_u, to_nick) in rows {
         let kind = if content.trim().is_empty() {
             "like"
         } else {
@@ -5314,7 +5554,7 @@ pub async fn q_sns_notifications(
         } else {
             names.display(&feed_author_u)
         };
-        out.push(json!({
+        let mut entry = json!({
             "type": kind,
             "time": fmt_time(ct, "%m-%d %H:%M"),
             "timestamp": ct,
@@ -5325,7 +5565,19 @@ pub async fn q_sns_notifications(
             "feed_author_username": feed_author_u,
             "feed_author": feed_author_display,
             "feed_preview": feed_preview,
-        }));
+        });
+        if !to_u.is_empty() {
+            entry["to_username"] = json!(to_u);
+            let to_display = if !to_nick.is_empty() {
+                to_nick
+            } else {
+                names.display(&to_u)
+            };
+            entry["to_nickname"] = json!(to_display);
+        } else if !to_nick.is_empty() {
+            entry["to_nickname"] = json!(to_nick);
+        }
+        out.push(entry);
     }
     let total = out.len();
     Ok(json!({ "notifications": out, "total": total }))
@@ -5395,6 +5647,7 @@ fn parse_media_from_timeline(timeline: Node) -> Vec<Value> {
             let size_el = xml_child(media, "size");
             let mut out = serde_json::Map::new();
 
+            insert_media_string(&mut out, "id", xml_text(xml_child(media, "id")));
             insert_media_string(&mut out, "type", xml_text(xml_child(media, "type")));
             insert_media_string(&mut out, "sub_type", xml_text(xml_child(media, "sub_type")));
             insert_media_string(&mut out, "url", xml_text(url_el));
@@ -5424,7 +5677,7 @@ fn parse_media_from_timeline(timeline: Node) -> Vec<Value> {
             insert_media_string(
                 &mut out,
                 "video_md5",
-                xml_text(xml_child(media, "videomd5")),
+                xml_attr(url_el, "videomd5").or_else(|| xml_text(xml_child(media, "videomd5"))),
             );
             insert_media_string(
                 &mut out,
@@ -5436,6 +5689,18 @@ fn parse_media_from_timeline(timeline: Node) -> Vec<Value> {
                 "video_duration",
                 xml_text(xml_child(media, "videoDuration")).and_then(|v| v.parse::<i64>().ok()),
             );
+            if let Some(live_media) =
+                xml_child(media, "LivePhoto").and_then(|lp| xml_child(lp, "liveMedia"))
+            {
+                let lp_url = xml_child(live_media, "url");
+                let lp_enc = xml_child(live_media, "enc");
+                insert_media_string(&mut out, "live_photo_url", xml_text(lp_url));
+                insert_media_string(
+                    &mut out,
+                    "live_photo_enc_key",
+                    xml_attr(lp_enc, "key").or_else(|| xml_attr(lp_url, "key")),
+                );
+            }
 
             Value::Object(out)
         })
@@ -5463,13 +5728,71 @@ struct ParsedPost {
     content: String,
     media: Vec<Value>,
     location: String,
+    location_detail: Option<Value>,
     content_type: Option<String>,
     title: Option<String>,
     url: Option<String>,
+    app_name: Option<String>,
+    music: Option<Value>,
     article: Option<Value>,
     link: Option<Value>,
     finder: Option<Value>,
     weapp: Option<Value>,
+}
+
+fn parse_location_detail(timeline: Node) -> (String, Option<Value>) {
+    let Some(loc) = xml_child(timeline, "location") else {
+        return (String::new(), None);
+    };
+    let poi_name = xml_attr(Some(loc), "poiName");
+    let city = xml_attr(Some(loc), "city");
+    let country = xml_attr(Some(loc), "country");
+    let poi_address = xml_attr(Some(loc), "poiAddress");
+    // 微信 XML 的 location 属性把经纬度写反了：latitude 实际是经度，longitude 实际是纬度
+    let lng = xml_attr(Some(loc), "latitude")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| *v != 0.0);
+    let lat = xml_attr(Some(loc), "longitude")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| *v != 0.0);
+
+    let display = poi_name
+        .clone()
+        .or_else(|| city.clone())
+        .unwrap_or_default();
+
+    let mut detail = serde_json::Map::new();
+    insert_media_string(&mut detail, "country", country);
+    insert_media_string(&mut detail, "city", city);
+    insert_media_string(&mut detail, "poi_name", poi_name);
+    insert_media_string(&mut detail, "poi_address", poi_address);
+    if let (Some(lat), Some(lng)) = (lat, lng) {
+        detail.insert("lat".into(), json!(lat));
+        detail.insert("lng".into(), json!(lng));
+    }
+    let detail_val = if detail.is_empty() {
+        None
+    } else {
+        Some(Value::Object(detail))
+    };
+    (display, detail_val)
+}
+
+fn parse_music_share(content_obj: Node) -> Option<Value> {
+    let ms = xml_child(content_obj, "musicShareItem")?;
+    let mut out = serde_json::Map::new();
+    insert_media_string(&mut out, "singer", xml_text(xml_child(ms, "mvSingerName")));
+    insert_media_string(&mut out, "album", xml_text(xml_child(ms, "mvAlbumName")));
+    insert_media_i64(
+        &mut out,
+        "duration_ms",
+        xml_text(xml_child(ms, "musicDuration")).and_then(|v| v.parse::<i64>().ok()),
+    );
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
 }
 
 fn parse_post_xml_fallback(tid: i64, user_name_column: &str, content: &str) -> ParsedPost {
@@ -5487,6 +5810,7 @@ fn parse_post_xml_fallback(tid: i64, user_name_column: &str, content: &str) -> P
         user_name_column.to_string()
     };
     let location = extract_xml_attr(content, "location", "poiName")
+        .or_else(|| extract_xml_attr(content, "location", "city"))
         .map(|s| unescape_html(&s))
         .unwrap_or_default();
 
@@ -5497,9 +5821,12 @@ fn parse_post_xml_fallback(tid: i64, user_name_column: &str, content: &str) -> P
         content: text,
         media: Vec::new(),
         location,
+        location_detail: None,
         content_type: None,
         title: extract_xml_text(content, "title").map(|s| unescape_html(&s)).filter(|s| !s.is_empty() && !s.contains("当前微信版本不支持展示该内容")),
         url: extract_xml_text(content, "contentUrl").map(|s| unescape_html(&s)).filter(|s| !s.is_empty() && !s.starts_with("https://support.weixin.qq.com/")),
+        app_name: None,
+        music: None,
         article: None,
         link: None,
         finder: None,
@@ -5535,12 +5862,10 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
         user_name_column.to_string()
     };
     let media = parse_media_from_timeline(timeline);
-    let location = xml_child(timeline, "location")
-        .and_then(|n| n.attribute("poiName"))
-        .map(str::to_string)
-        .unwrap_or_default();
+    let (location, location_detail) = parse_location_detail(timeline);
 
     let content_obj = xml_child(timeline, "ContentObject");
+    let music = content_obj.and_then(parse_music_share);
     let content_type = content_obj
         .and_then(|co| xml_text(xml_child(co, "type")))
         .filter(|s| !s.is_empty());
@@ -5602,7 +5927,7 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
             if let Some(v) = raw_title.as_ref() { m.insert("title".into(), Value::String(v.clone())); }
             if let Some(v) = raw_desc.as_ref() { m.insert("description".into(), Value::String(v.clone())); }
             if let Some(v) = raw_url.as_ref() { m.insert("url".into(), Value::String(v.clone())); }
-            if let Some(v) = app_name { m.insert("source".into(), Value::String(v)); }
+            if let Some(v) = app_name.as_ref() { m.insert("source".into(), Value::String(v.clone())); }
             (None, if m.is_empty() { None } else { Some(Value::Object(m)) })
         }
     } else {
@@ -5634,9 +5959,12 @@ fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost
         content: text,
         media,
         location,
+        location_detail,
         content_type,
         title,
         url,
+        app_name,
+        music,
         article,
         link,
         finder,
@@ -5662,9 +5990,12 @@ fn post_to_value(p: ParsedPost, names: &Names) -> Value {
         "location": p.location,
     });
     if let Some(map) = obj.as_object_mut() {
+        if let Some(v) = p.location_detail { map.insert("location_detail".into(), v); }
         if let Some(v) = p.content_type { map.insert("content_type".into(), Value::String(v)); }
         if let Some(v) = p.title { map.insert("title".into(), Value::String(v)); }
         if let Some(v) = p.url { map.insert("url".into(), Value::String(v)); }
+        if let Some(v) = p.app_name { map.insert("app_name".into(), Value::String(v)); }
+        if let Some(v) = p.music { map.insert("music".into(), v); }
         if let Some(v) = p.article { map.insert("article".into(), v); }
         if let Some(v) = p.link { map.insert("link".into(), v); }
         if let Some(v) = p.finder { map.insert("finder".into(), v); }
@@ -7602,10 +7933,7 @@ mod sns_tests {
                 ("wxid_hust".into(), "华科 文杰".into()),
                 ("wxid_unique".into(), "张三".into()),
             ]),
-            md5_to_uname: HashMap::new(),
-            msg_db_keys: Vec::new(),
-            biz_msg_db_keys: Vec::new(),
-            verify_flags: HashMap::new(),
+            ..Default::default()
         };
 
         // 模糊命中多个联系人必须返回 Ambiguous，绝不静默挑名字最短的
@@ -7633,6 +7961,65 @@ mod sns_tests {
             resolve_username_checked("张", &names),
             ResolveOutcome::Matched("wxid_unique".into())
         );
+    }
+
+    #[test]
+    fn fmt_content_enriches_sticker_caption_from_emoticon_map() {
+        let mut captions = HashMap::new();
+        captions.insert(
+            "750254495c59e629938b06cfe58cd528".to_string(),
+            "祝福泥".to_string(),
+        );
+        let xml = r#"<msg><emoji fromusername="a" md5="750254495C59E629938B06CFE58CD528" /></msg>"#;
+        assert_eq!(
+            fmt_content_with_voice_and_captions(1, 47, xml, false, None, Some(&captions)),
+            "[表情: 祝福泥]"
+        );
+        assert_eq!(
+            fmt_content_with_voice_and_captions(
+                1,
+                47,
+                r#"<msg><emoji md5="unknown" /></msg>"#,
+                false,
+                None,
+                Some(&captions)
+            ),
+            "[表情]"
+        );
+    }
+
+    #[test]
+    fn parse_post_xml_extracts_swapped_gps_music_and_live_photo() {
+        let xml = r#"<TimelineObject>
+            <username>wxid_u1</username>
+            <createTime>1735500000</createTime>
+            <contentDesc>打卡</contentDesc>
+            <location country="中国" city="上海市" poiName="外滩" poiAddress="中山东一路" latitude="121.4903" longitude="31.2397" />
+            <appInfo><appName>网易云音乐</appName></appInfo>
+            <ContentObject>
+                <type>4</type>
+                <title>稻香</title>
+                <musicShareItem><mvSingerName>周杰伦</mvSingerName><mvAlbumName>魔杰座</mvAlbumName><musicDuration>223000</musicDuration></musicShareItem>
+                <mediaList>
+                    <media>
+                        <id>123</id>
+                        <type>2</type>
+                        <url md5="abc" key="42">https://example.com/img.jpg</url>
+                        <LivePhoto><liveMedia><url>https://example.com/live.mp4</url><enc key="99"/></liveMedia></LivePhoto>
+                    </media>
+                </mediaList>
+            </ContentObject>
+        </TimelineObject>"#;
+        let p = parse_post_xml(1, "wxid_u1", xml);
+        assert_eq!(p.location, "外滩");
+        let detail = p.location_detail.as_ref().expect("location_detail");
+        assert!((detail["lat"].as_f64().unwrap() - 31.2397).abs() < 1e-6);
+        assert!((detail["lng"].as_f64().unwrap() - 121.4903).abs() < 1e-6);
+        assert_eq!(p.app_name.as_deref(), Some("网易云音乐"));
+        assert_eq!(p.music.as_ref().unwrap()["singer"], "周杰伦");
+        assert_eq!(p.media[0]["id"], "123");
+        assert_eq!(p.media[0]["live_photo_url"], "https://example.com/live.mp4");
+        assert_eq!(p.media[0]["live_photo_enc_key"], "99");
     }
 
     #[test]

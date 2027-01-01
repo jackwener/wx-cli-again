@@ -10,10 +10,10 @@ use std::collections::{HashMap, HashSet};
 use super::cache::DbCache;
 use super::query::{
     add_sender_identity, appmsg_type_code, appmsg_url_for_message, attach_type_fields,
-    chat_type_of, decompress_message, find_msg_shards, fmt_content, fmt_content_with_voice,
-    fmt_time, fmt_type, get_content_bytes, load_group_nicknames, load_id2u, q_sessions,
-    resolve_chat_strict, resolve_message_sender, sender_label, sender_username, type_code,
-    type_id, Names,
+    chat_type_of, decompress_message, find_msg_shards, fmt_content,
+    fmt_content_with_voice_and_captions, fmt_time, fmt_type, get_content_bytes,
+    load_group_nicknames, load_id2u, q_sessions, resolve_chat_strict, resolve_message_sender,
+    sender_label, sender_username, type_code, type_id, Names,
 };
 
 /// Decode a protobuf varint starting at `offset`.
@@ -704,6 +704,7 @@ pub async fn q_context(
         let tname = shard.table.clone();
         let uname = username.clone();
         let names_map = names.map.clone();
+        let emoticon_captions = names.emoticon_captions.clone();
         let gnick = group_nicknames.clone();
         let cap_b = before.saturating_add(5) as i64;
         let cap_a = after.saturating_add(5) as i64;
@@ -737,12 +738,13 @@ pub async fn q_context(
                         };
                         let s_uname = sender_username(rsid, &content, is_group, &uname, &id2u);
                         let sender = sender_label(rsid, &content, is_group, &uname, &id2u, &names_map, &gnick);
-                        let text = fmt_content_with_voice(
+                        let text = fmt_content_with_voice_and_captions(
                             lid,
                             ltype,
                             &content,
                             is_group,
                             voice_transcript.as_deref(),
+                            Some(&emoticon_captions),
                         );
                         let mut m = json!({
                             "timestamp": ts,
@@ -1011,6 +1013,7 @@ pub async fn q_batch_history(
             let uname2 = uname.clone();
             let owner2 = owner_wxid.clone();
             let names_map = names.map.clone();
+            let emoticon_captions = names.emoticon_captions.clone();
             let gnick2 = gnick.clone();
             let cap = per_chat_limit as i64;
 
@@ -1070,12 +1073,13 @@ pub async fn q_batch_history(
                             let s_uname = sender_username(rsid, &raw, is_group, &uname2, &id2u);
                             let sender = sender_label(rsid, &raw, is_group, &uname2, &id2u, &names_map, &gnick2);
                             let is_self = detect_is_self(is_group, &s_uname, &uname2, &owner2);
-                            let text = fmt_content_with_voice(
+                            let text = fmt_content_with_voice_and_captions(
                                 lid,
                                 ltype,
                                 &raw,
                                 is_group,
                                 voice_transcript.as_deref(),
+                                Some(&emoticon_captions),
                             );
                             let at = if lo == 49 { appmsg_type_code(&raw) } else { None };
                             let mut row = json!({
