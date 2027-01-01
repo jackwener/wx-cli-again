@@ -74,6 +74,68 @@ pub fn open_encrypted_readonly(path: &Path, key_hex: &str) -> Result<Connection>
     Ok(conn)
 }
 
+/// 优先零拷贝在线只读打开；若源库存在活跃 `-wal`（微信正在运行），则自动解密并合并 `-wal`
+/// 到 `~/.wx-cli/cache/walsnap_<md5>.db` 后只读打开，绝不触碰微信源目录。
+pub fn open_encrypted_readonly_with_wal_fallback(path: &Path, key_hex: &str) -> Result<Connection> {
+    let wal_path = wal_path_for(path);
+    if !wal_path.exists() {
+        return open_encrypted_readonly(path, key_hex);
+    }
+
+    let enc_key = parse_hex_key32(key_hex)?;
+    let cache_dir = crate::config::cache_dir();
+    std::fs::create_dir_all(&cache_dir)?;
+    let hash = format!("{:x}", md5::compute(path.to_string_lossy().as_bytes()));
+    let snap_path = cache_dir.join(format!("walsnap_{hash}.db"));
+
+    let src_mtime = max_mtime(path, &wal_path);
+    let snap_mtime = std::fs::metadata(&snap_path)
+        .and_then(|m| m.modified())
+        .ok();
+    let need_rebuild = match (src_mtime, snap_mtime) {
+        (Some(s), Some(c)) => c < s,
+        _ => true,
+    };
+
+    if need_rebuild {
+        let tmp_path = cache_dir.join(format!("walsnap_{hash}.{}.tmp", std::process::id()));
+        super::full_decrypt(path, &tmp_path, &enc_key)?;
+        if let Err(e) = super::wal::apply_wal(&wal_path, &tmp_path, &enc_key) {
+            eprintln!("[sqlcipher] WAL 合并警告（降级使用主库快照）: {:#}", e);
+        }
+        if std::fs::rename(&tmp_path, &snap_path).is_err() {
+            // Windows 上若旧快照正被并发读取，直接打开 tmp 快照
+            let conn = open_encrypted_readonly(&tmp_path, "")?;
+            return Ok(conn);
+        }
+    }
+
+    open_encrypted_readonly(&snap_path, "")
+}
+
+fn parse_hex_key32(key_hex: &str) -> Result<[u8; 32]> {
+    if key_hex.len() != 64 || !key_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("SQLCipher key 必须是 64 位 hex，实际 len={}", key_hex.len());
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&key_hex[i * 2..i * 2 + 2], 16)
+            .context("解析 64 位 hex key 失败")?;
+    }
+    Ok(out)
+}
+
+fn max_mtime(a: &Path, b: &Path) -> Option<std::time::SystemTime> {
+    let ma = std::fs::metadata(a).and_then(|m| m.modified()).ok();
+    let mb = std::fs::metadata(b).and_then(|m| m.modified()).ok();
+    match (ma, mb) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
 /// 探测文件头是否为明文 `SQLite format 3\0`。
 pub fn is_plaintext_sqlite(path: &Path) -> bool {
     let mut buf = [0u8; 16];
@@ -109,16 +171,16 @@ pub(crate) fn sqlite_immutable_readonly_uri(path: &Path) -> String {
         // Unix 绝对路径 /tmp/... → file:///tmp/...
         encoded.push_str("//");
     }
-    for byte in stripped.as_bytes() {
-        match *byte {
-            b'?' => encoded.push_str("%3F"),
-            b'#' => encoded.push_str("%23"),
-            b'%' => encoded.push_str("%25"),
-            b' ' => encoded.push_str("%20"),
-            _ if *byte < 0x20 || *byte == 0x7F => {
-                encoded.push_str(&format!("%{:02X}", byte));
+    for ch in stripped.chars() {
+        match ch {
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            '%' => encoded.push_str("%25"),
+            ' ' => encoded.push_str("%20"),
+            c if (c as u32) < 0x20 || c == '\x7F' => {
+                encoded.push_str(&format!("%{:02X}", c as u32));
             }
-            other => encoded.push(other as char),
+            other => encoded.push(other),
         }
     }
     encoded.push_str("?mode=ro&immutable=1");
@@ -194,7 +256,11 @@ mod tests {
     fn opens_plaintext_sqlite_readonly_without_creating_sidecars() {
         let dir = std::env::temp_dir().join(format!("wx-sqlcipher-plain-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let db = dir.join("a#b?c 1.db");
+        #[cfg(windows)]
+        let fname = "a#b%c 1.db";
+        #[cfg(not(windows))]
+        let fname = "a#b?c 1.db";
+        let db = dir.join(fname);
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch("CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('ok');")
             .unwrap();
@@ -203,17 +269,28 @@ mod tests {
         let ro = open_encrypted_readonly(&db, "").unwrap();
         let val: String = ro.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(val, "ok");
-        assert!(!dir.join("a#b?c 1.db-wal").exists());
-        assert!(!dir.join("a#b?c 1.db-shm").exists());
+        assert!(!dir.join(format!("{fname}-wal")).exists());
+        assert!(!dir.join(format!("{fname}-shm")).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn encodes_special_chars_and_windows_drive_in_sqlite_uri() {
-        let uri = sqlite_immutable_readonly_uri(Path::new("/tmp/a#b?c%20 d.db"));
-        assert_eq!(
-            uri,
-            "file:///tmp/a%23b%3Fc%2520%20d.db?mode=ro&immutable=1"
-        );
+        #[cfg(windows)]
+        {
+            let uri = sqlite_immutable_readonly_uri(Path::new(r"C:\tmp\微信\a#b?c%20 d.db"));
+            assert_eq!(
+                uri,
+                "file:///C:/tmp/微信/a%23b%3Fc%2520%20d.db?mode=ro&immutable=1"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let uri = sqlite_immutable_readonly_uri(Path::new("/tmp/微信/a#b?c%20 d.db"));
+            assert_eq!(
+                uri,
+                "file:///tmp/微信/a%23b%3Fc%2520%20d.db?mode=ro&immutable=1"
+            );
+        }
     }
 }

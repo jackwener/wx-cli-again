@@ -46,7 +46,7 @@ pub fn cmd_voice_export(
     }
 
     for (path, key) in candidates {
-        let conn = match sqlcipher::open_encrypted_readonly(&path, &key) {
+        let conn = match sqlcipher::open_encrypted_readonly_with_wal_fallback(&path, &key) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("skip {}: {:#}", path.display(), e);
