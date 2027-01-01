@@ -196,6 +196,7 @@ pub fn cmd_export_batch(
         let n = top.unwrap_or(10);
         let resp = transport::send(Request::Sessions {
             limit: n,
+            drafts_only: false,
             with_meta: false,
             debug_source: false,
         })?;

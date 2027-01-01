@@ -13,6 +13,8 @@ pub enum Request {
         #[serde(default = "default_limit_20")]
         limit: usize,
         #[serde(default, skip_serializing_if = "is_false")]
+        drafts_only: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
         with_meta: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         debug_source: bool,

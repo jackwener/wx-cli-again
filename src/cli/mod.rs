@@ -103,6 +103,9 @@ enum Commands {
         /// 会话数量
         #[arg(short = 'n', long, default_value = "20")]
         limit: usize,
+        /// 仅显示有未发送草稿的会话
+        #[arg(long)]
+        drafts: bool,
         /// 输出 JSON（默认 YAML）
         #[arg(long)]
         json: bool,
@@ -1294,7 +1297,11 @@ fn dispatch(cli: Cli) -> Result<()> {
             base_redact,
             config,
         ),
-        Commands::Sessions { limit, json } => sessions::cmd_sessions(limit, mk_opts(json)),
+        Commands::Sessions {
+            limit,
+            drafts,
+            json,
+        } => sessions::cmd_sessions(limit, drafts, mk_opts(json)),
         Commands::History {
             chat,
             limit,
