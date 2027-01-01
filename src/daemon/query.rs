@@ -6795,22 +6795,28 @@ pub async fn q_sns_media_extract(
 
     let output_path2 = output_path.clone();
     let report = tokio::task::spawn_blocking(move || -> Result<Value> {
-        let out = std::process::Command::new("curl")
-            .args([
-                "-fsSL",
-                "--proto",
-                "=http,https",
-                "--proto-redir",
-                "=http,https",
-                "--max-time",
-                "60",
-                "-A",
-                "MicroMessenger Client",
-                "--",
-                &download_url,
-            ])
-            .output()
-            .context("调用 curl 下载失败")?;
+        let mut cmd = std::process::Command::new("curl");
+        cmd.args([
+            "-fsSL",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-time",
+            "60",
+            "-A",
+            "MicroMessenger Client",
+            "--",
+            &download_url,
+        ])
+        .stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd.output().context("调用 curl 下载失败")?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             anyhow::bail!("下载朋友圈媒体失败 ({}): {}", out.status, err.trim());

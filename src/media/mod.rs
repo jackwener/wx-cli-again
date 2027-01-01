@@ -265,13 +265,18 @@ pub fn decode_silk_to_wav(silk_bytes: &[u8], out_wav: &Path) -> Result<String> {
     // Try silk_v3_decoder (or decoder) -> pcm -> ffmpeg -> wav
     let mut decoded_pcm = false;
     for bin in ["silk_v3_decoder", "silk-decoder"] {
-        if let Ok(status) = std::process::Command::new(bin)
-            .args([
-                silk_tmp.to_string_lossy().as_ref(),
-                pcm_tmp.to_string_lossy().as_ref(),
-            ])
-            .status()
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args([
+            silk_tmp.to_string_lossy().as_ref(),
+            pcm_tmp.to_string_lossy().as_ref(),
+        ])
+        .stdin(std::process::Stdio::null());
+        #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(status) = cmd.status() {
             if status.success() && pcm_tmp.exists() {
                 decoded_pcm = true;
                 break;
@@ -280,20 +285,26 @@ pub fn decode_silk_to_wav(silk_bytes: &[u8], out_wav: &Path) -> Result<String> {
     }
 
     if decoded_pcm {
-        let status = std::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f",
-                "s16le",
-                "-ar",
-                "24000",
-                "-ac",
-                "1",
-                "-i",
-                pcm_tmp.to_string_lossy().as_ref(),
-                out_wav.to_string_lossy().as_ref(),
-            ])
-            .status();
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args([
+            "-y",
+            "-f",
+            "s16le",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            "-i",
+            pcm_tmp.to_string_lossy().as_ref(),
+            out_wav.to_string_lossy().as_ref(),
+        ])
+        .stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let status = cmd.status();
         let _ = std::fs::remove_dir_all(&tmp_dir);
         if let Ok(st) = status {
             if st.success() {
@@ -303,18 +314,24 @@ pub fn decode_silk_to_wav(silk_bytes: &[u8], out_wav: &Path) -> Result<String> {
     }
 
     // Fallback: direct ffmpeg (some builds ship libsilk / silk demuxer)
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-i",
-            silk_tmp.to_string_lossy().as_ref(),
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            out_wav.to_string_lossy().as_ref(),
-        ])
-        .status();
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-i",
+        silk_tmp.to_string_lossy().as_ref(),
+        "-ar",
+        "16000",
+        "-ac",
+        "1",
+        out_wav.to_string_lossy().as_ref(),
+    ])
+    .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let status = cmd.status();
     let _ = std::fs::remove_dir_all(&tmp_dir);
     if let Ok(st) = status {
         if st.success() {
